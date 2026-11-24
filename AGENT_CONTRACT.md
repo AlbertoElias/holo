@@ -105,9 +105,10 @@ limit (default `16g`). `CI_EMULATE_NODE_HEAP` sets Node's heap in MB (default
 `4096`, what Node picks on a 16 GB runner; in a smaller Docker VM Node picks
 about 2 GB, and the viewer's Vite build runs out of heap). One emulation runs at a time: Docker Desktop's VM is
 usually smaller than two runners, and overlapping runs crash pages and time
-out navigations that pass on their own, so `ci-emulate.sh` takes the same
-machine-wide lock as `verify:pr` (`scripts/verify-lock.ts`; a second run
-waits and prints the holder; `CI_EMULATE_NO_LOCK=1` skips it).
+out navigations that pass on their own, so `ci-emulate.sh` takes a
+one-holder emulation lock, and then one of the check slots that `verify:pr`
+runs share (`scripts/verify-lock.ts`; a waiting run prints the holders;
+`CI_EMULATE_NO_LOCK=1` skips both).
 `CI_EMULATE_LOAD=N` runs N busy loops on the container's CPUs beside the
 command, a starved runner: a check that waits wall-clock time for something
 the page does on its own clock (frames, the mixer, a GPU readback, a UI fold
@@ -131,12 +132,24 @@ hosted CI is still a defect to explain, not something to rerun.
   merge-base: everything runs). `pnpm run verify:pr -- --dry-run` prints the
   plan; `pnpm run verify:full` (or `verify:pr -- --full`) runs every suite
   (capture XR flows, viewer AR checks, pipeline, portal, Quick Look tool check). Keep `STEPS` in
-  `scripts/verify-pr.ts` in step with the CI jobs. Only one `verify:pr` (or
-  `ci-emulate.sh`) runs at a time on the machine: a second waits, printing the
-  holder's PID, branch and worktree, and takes the lock when the holder exits,
-  however it dies. Waiters get the lock in arrival order (a ticket queue in the
-  git common directory). `VERIFY_PR_NO_LOCK=1` skips it for a run on moved
-  ports.
+  `scripts/verify-pr.ts` in step with the CI jobs. `verify:pr` and
+  `ci-emulate.sh` runs share the machine's check slots (2 by default;
+  `VERIFY_PR_SLOTS` sets the count, the same in every run). Each slot owns a
+  block of 100 ports from `VERIFY_PR_PORT_BASE` (default 42000): slot 1 has
+  42100-42199. A run takes a slot for each step that runs and releases it
+  after the step; it asks for the same slot again, so its ports stay the
+  same. `xr-capture` takes every slot (its real-time checks fail as too slow
+  beside another heavy step). The run prints its slot and its ports, and gives each step
+  `E2E_BASE_URL`, `E2E_API_PORT`, `E2E_CAPTURE_URL`, `E2E_POLYPIZZA_PORT`,
+  `E2E_POLYHAVEN_PORT`, `KNOWLEDGE_E2E_PORT` and `DEV_PORT` from its block, in
+  place of values in the environment. When every slot is in use, a run waits
+  and prints each holder's PID, branch, worktree and ports; it takes a slot
+  when a holder exits, however it dies. Waiters get a slot in arrival order (a
+  ticket queue in the git common directory). A free slot whose ports another
+  process holds (a server left behind) is not used, and the waiter names the
+  process. Only one run at a time in a worktree; a second exits with a
+  message. `VERIFY_PR_NO_LOCK=1` takes no slot and no ports. See
+  [`docs/features/verify-slots.md`](docs/features/verify-slots.md).
 - `verify:pr` does not run a selected step again when the same inputs already
   passed it, in this worktree or another one (`scripts/verify-cache.ts`,
   [`docs/features/archive/verify-result-cache.md`](docs/features/archive/verify-result-cache.md)).
@@ -154,10 +167,9 @@ hosted CI is still a defect to explain, not something to rerun.
   `verify:full` run every selected step and still store passes: use one when
   you doubt a stored pass, for example after a flaky test. The cache turns
   itself off, with a printed reason, when it cannot decide (packages that do
-  not match `pnpm-lock.yaml`, an unmerged index). A run takes the machine-wide
-  lock only before the first step that runs (doctor and `check:ci-areas` do
-  not need it), so a run with no step to execute does not wait for another
-  session.
+  not match `pnpm-lock.yaml`, an unmerged index). A run takes a check slot
+  only for a step that runs (doctor and `check:ci-areas` do not need one),
+  so a run with no step to execute does not wait for another session.
 - `verify:pr` writes its exit code to `output/verify-pr.exit` when it ends.
   Wait on that file, not on the log:
   `until [ -s output/verify-pr.exit ]; do sleep 20; done` (give a watcher at
@@ -253,6 +265,8 @@ Rules:
 
 - Viewer web E2E and smoke tests assume `https://localhost:3174`.
 - Capture XR checks prefer `https://127.0.0.1:5174`.
+- `verify:pr` moves every suite to its slot's port block (from 42000); see
+  "Pre-Handoff Check Policy" above.
 - Use `https://localhost:*` for desktop/local XR emulation and a non-localhost secure origin for native mobile/headset WebXR.
 - When a required port is occupied, scripts should fail fast with a clear message.
 - IWSDK's managed capture runtime owns `5174`; stop it with

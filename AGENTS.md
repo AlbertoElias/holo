@@ -210,16 +210,20 @@ for git-ignored files and while resolving a merge, cherry-pick or rebase.
   agent has modified in a shared tree.
 - Worktrees isolate files, not runtime. Ports (`3001`, `3174`, `5173`, `5174`,
   `5175`, `4176`), dev servers, and local databases are still shared, so only one agent runs
-  the XR harness or a dev server at a time unless ports are reassigned via
+  the XR harness or a dev server on the default ports at a time unless ports are reassigned via
   `CAPTURE_RUNTIME_PORT` (the managed runtime), `DEV_PORT` (`run-xr-checks.ts`
-  and the capture XR checks) / `E2E_API_PORT`. `verify:pr` and
-  `scripts/ci-emulate.sh` share a machine-wide lock: a second run waits and
-  prints who holds it, so start yours and let it queue. A `verify:pr` run
-  takes the lock only before its first check that really runs, so a run whose
-  checks all passed before with the same inputs does not wait. To run beside another
-  anyway, move `E2E_BASE_URL`, `E2E_POLYPIZZA_PORT`, `E2E_POLYHAVEN_PORT`,
-  `E2E_CAPTURE_URL` and `KNOWLEDGE_E2E_PORT` off their defaults and set
-  `VERIFY_PR_NO_LOCK=1`.
+  and the capture XR checks) / `E2E_API_PORT`. `verify:pr` runs do not use
+  those ports: the machine has check slots (2 by default, `VERIFY_PR_SLOTS`
+  sets the count), and each slot comes with its own block of ports, which the
+  run gives to its suites. So runs from two worktrees check at the same time.
+  A run waits only when every slot is in use, and prints who holds them; start
+  yours and let it queue. A run holds a slot only while one of its checks
+  runs, so a run whose checks all passed before with the same inputs does not
+  wait. Capture XR has real-time checks and takes every slot while it runs.
+  `scripts/ci-emulate.sh` takes a slot too, and only one emulation runs at a
+  time. One run at a time in each worktree.
+  `VERIFY_PR_NO_LOCK=1` takes no slot and no ports (the suites then use the
+  port variables of the environment, or their defaults).
 - Test code waits on conditions or the page's own clock, never a fixed
   wall-clock sleep: `pnpm run doctor` fails a file that gains a
   `waitForTimeout` or sleep promise beyond `scripts/wall-clock-waits.json`

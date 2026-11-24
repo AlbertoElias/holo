@@ -17,25 +17,30 @@
 //   --no-fetch  skip `git fetch origin main` (offline)
 //   --no-cache  run every selected step (also VERIFY_PR_NO_CACHE=1); passes are still stored
 //
-// Only one verify:pr runs its checks at a time on the machine
-// (scripts/verify-lock.ts): a second run waits and prints who holds the lock.
-// A run takes the lock before the first step that runs and is not `free`
-// (doctor and ci-areas: seconds, no server). Thus a run whose steps all passed
-// before with the same inputs does not wait. VERIFY_PR_NO_LOCK=1 skips the
-// lock for a run whose suites use moved ports.
+// A few verify:pr runs check at the same time on the machine, one step in each
+// check slot (scripts/verify-lock.ts, docs/features/verify-slots.md). A run
+// takes a slot for each step that runs and is not `free` (doctor and
+// ci-areas: seconds, no server), and releases it after the step. It waits
+// only when every slot is in use, and prints who holds them. A step marked
+// `alone` takes every slot. A slot comes with a block of ports: the run gives
+// the step the port variables of its block, so two runs never bind the same
+// port, and it asks for the same slot again for its next step. A run whose
+// steps all passed before with the same inputs does not wait. Only one run at
+// a time in a worktree (output/verify-pr.pid). VERIFY_PR_NO_LOCK=1 takes no
+// slot and no ports.
 //
 // Progress goes to stdout with NUL bytes made visible (Vite prints module ids
 // prefixed with \0, which makes grep treat a log as binary). The final status
 // is written to output/verify-pr.exit, so a watcher can wait for that file
 // instead of grepping a log: `until [ -s output/verify-pr.exit ]; do sleep 20; done`.
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { openCache, type Decision, type ResultCache, type StepCache } from "./verify-cache.ts";
-import { acquireLock, type HeldLock } from "./verify-lock.ts";
+import { acquireLock, busyPorts, portLease, slotCount, type HeldLock, type PortLease } from "./verify-lock.ts";
 
 type Area =
   | "quality"
@@ -52,11 +57,13 @@ interface Step {
   /** How a stored pass is keyed. Without it the step always runs. */
   cache?: StepCache;
   command: string;
-  /** Runs for seconds and starts no server, so it does not need the machine-wide lock. */
+  /** Runs for seconds and starts no server, so it does not need a check slot. */
   free?: boolean;
+  /** Cannot share the machine, and why: the step takes every check slot while it runs. */
+  alone?: string;
   label: string;
-  /** The port of a server that the suite uses when one is already there (Playwright `reuseExistingServer`). */
-  reusesPort?: () => number;
+  /** The port of a server that the suite uses when one is already there (Playwright `reuseExistingServer`), from the step's environment. */
+  reusesPort?: (env: NodeJS.ProcessEnv) => number;
 }
 
 // The viewer's Playwright suites: one stored pass per spec file. The report
@@ -82,7 +89,7 @@ export const STEPS: Step[] = [
     label: "knowledge",
     command: "pnpm run test:knowledge",
     cache: { inputs: "tree" },
-    reusesPort: () => Number(process.env.KNOWLEDGE_E2E_PORT ?? 4176)
+    reusesPort: (env) => Number(env.KNOWLEDGE_E2E_PORT ?? 4176)
   },
   { area: "pipeline", label: "pipeline", command: "pnpm run test:smoke:pipeline", cache: viewerSpecs("test-e2e-pipeline") },
   { area: "portal", label: "portal", command: "pnpm run test:portal", cache: viewerSpecs("test-e2e-portal") },
@@ -90,7 +97,10 @@ export const STEPS: Step[] = [
   { area: "usdz_tools", label: "usdz-tools", command: "pnpm run test:usdz-tools" },
   // Not cached: it builds pieces with the authoring tools, which the suites' keys leave out, and its own inputs are not listed yet.
   { area: "authoring_solver", label: "solver-regression", command: "pnpm --filter @holoim/capture run test:authoring:solver" },
-  { area: "capture_xr", label: "xr-capture", command: "pnpm run test:xr:capture", cache: { inputs: "code" } },
+  // Capture XR runs real-time checks (mic-mouth plays sound, ar-record and
+  // height count frames per second): beside another heavy step they fail as
+  // too slow (docs/features/verify-slots.md, measurement).
+  { area: "capture_xr", label: "xr-capture", command: "pnpm run test:xr:capture", cache: { inputs: "code" }, alone: "runs real-time checks" },
   { area: "web", label: "xr-viewer", command: "pnpm run test:xr:viewer", cache: viewerSpecs("test-e2e-mocked") }
 ];
 
@@ -150,7 +160,7 @@ function resolveAreas(full: boolean, fetch: boolean): { areas: Record<string, bo
 
 // Each step runs in its own process group, so a stopped verify:pr takes its dev
 // servers and browsers down with it instead of leaving them on the ports the
-// next lock holder needs.
+// next slot holder needs.
 const running = new Set<number>();
 
 function stopChildren(signal: NodeJS.Signals): void {
@@ -161,6 +171,67 @@ function stopChildren(signal: NodeJS.Signals): void {
       // already gone
     }
   }
+}
+
+// A verify:pr killed with SIGKILL runs no handler, so a guard process stops
+// the steps' groups: it reads "+<pgid>" and "-<pgid>" lines on a pipe from
+// this process, and when the pipe closes (this process exited, however it
+// died) it sends SIGTERM to each group still listed, then SIGKILL after 5 s.
+const GUARD = `
+const groups = new Set();
+let buffer = "";
+const signal = (name) => { for (const group of groups) { try { process.kill(-group, name); } catch {} } };
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  for (let end = buffer.indexOf("\\n"); end >= 0; end = buffer.indexOf("\\n")) {
+    const line = buffer.slice(0, end);
+    buffer = buffer.slice(end + 1);
+    if (line[0] === "+") groups.add(Number(line.slice(1))); else groups.delete(Number(line.slice(1)));
+  }
+});
+process.stdin.on("close", () => {
+  if (groups.size === 0) process.exit(0);
+  signal("SIGTERM");
+  setTimeout(() => { signal("SIGKILL"); process.exit(0); }, 5000);
+});
+`;
+let guard: ReturnType<typeof spawn> | null = null;
+
+function guardStep(pid: number, add: boolean): void {
+  if (!guard) {
+    guard = spawn(process.execPath, ["-e", GUARD], { detached: true, stdio: ["pipe", "ignore", "ignore"] });
+    guard.unref();
+    (guard.stdin as unknown as { unref(): void }).unref();
+    guard.stdin!.on("error", () => {});
+  }
+  guard.stdin!.write(`${add ? "+" : "-"}${pid}\n`);
+}
+
+// One run in each worktree: two runs in one tree share output/ (the exit
+// file, the reports, the test builds) and would overwrite each other.
+function claimWorktree(): void {
+  const file = path.resolve("output", "verify-pr.pid");
+  mkdirSync(path.dirname(file), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      writeFileSync(file, `${process.pid}\n`, { flag: "wx" });
+      process.once("exit", () => {
+        if (readFileSync(file, "utf8").trim() === String(process.pid)) rmSync(file, { force: true });
+      });
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const pid = Number(readFileSync(file, "utf8").trim());
+    // A live PID that is not verify:pr is a reused PID of a dead run.
+    const command = Number.isInteger(pid) && pid > 0 ? spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" }).stdout.trim() : "";
+    if (command.includes("verify-pr")) {
+      console.error(`[verify-pr] another verify:pr run is in progress in this worktree (PID ${pid}). Wait for it to write output/verify-pr.exit, or stop it.`);
+      process.exit(2);
+    }
+    rmSync(file, { force: true });
+  }
+  throw new Error("cannot claim output/verify-pr.pid");
 }
 
 const SIGNAL_EXIT: Record<string, number> = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
@@ -174,13 +245,19 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 function runStep(step: Step, env: Record<string, string> = {}): Promise<number> {
   return new Promise((resolve) => {
     const child = spawn(step.command, { shell: true, detached: true, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
-    if (child.pid) running.add(child.pid);
+    if (child.pid) {
+      running.add(child.pid);
+      guardStep(child.pid, true);
+    }
     const forward = (stream: NodeJS.WriteStream) => (chunk: Buffer) =>
       stream.write(chunk.toString("utf8").replaceAll("\0", "\\0"));
     child.stdout.on("data", forward(process.stdout));
     child.stderr.on("data", forward(process.stderr));
     const finish = (code: number) => {
-      if (child.pid) running.delete(child.pid);
+      if (child.pid) {
+        running.delete(child.pid);
+        guardStep(child.pid, false);
+      }
       resolve(code);
     };
     child.once("error", () => finish(1));
@@ -221,8 +298,6 @@ async function main(): Promise<void> {
   const args = new Set(process.argv.slice(2).filter((arg) => arg !== "--"));
   const full = args.has("--full");
   const exitFile = path.resolve("output", "verify-pr.exit");
-  mkdirSync(path.dirname(exitFile), { recursive: true });
-  rmSync(exitFile, { force: true });
 
   const { areas, note } = resolveAreas(full, !args.has("--no-fetch"));
   const noAreaInfo = Object.keys(areas).length === 0;
@@ -246,16 +321,58 @@ async function main(): Promise<void> {
     }
     return;
   }
+  claimWorktree();
+  rmSync(exitFile, { force: true });
 
-  // The lock is taken before the first step that needs it, not at the start.
+  // The slot is taken before the first step that needs it, not at the start.
   const noLock = process.env.VERIFY_PR_NO_LOCK === "1";
-  if (noLock) console.log("[verify-pr] VERIFY_PR_NO_LOCK=1: running without the machine-wide lock");
+  if (noLock) console.log("[verify-pr] VERIFY_PR_NO_LOCK=1: running without a check slot and without a port lease");
   let lock: HeldLock | null = null;
-  /** True when this call waited for the lock: the stored passes can be different after the wait. */
-  const takeLock = async (): Promise<boolean> => {
+  /** The port variables of the slot's block, for the steps. They replace values set in the environment. */
+  let leaseEnv: Record<string, string> = {};
+  /** True when this call waited for a slot: the stored passes can be different after the wait. */
+  const leases = new Map<number, PortLease>();
+  const lease = (slot: number) => leases.get(slot) ?? leases.set(slot, portLease(slot)).get(slot)!;
+  const slots = noLock ? 1 : slotCount();
+  const slotOptions = {
+    slots,
+    usable: async (slot: number) => {
+      const busy = await busyPorts(lease(slot));
+      return busy.length > 0 ? `port ${busy.join(", port ")} is in use` : null;
+    },
+    describeSlot: (slot: number) => ({ ports: `${lease(slot).first}-${lease(slot).last}` })
+  };
+  const useLease = (slot: number) => {
+    const held = lease(slot);
+    leaseEnv = held.env;
+    console.log(`[verify-pr] ports ${held.first}-${held.last}: ${Object.entries(leaseEnv).map(([name, value]) => `${name}=${value}`).join(" ")}`);
+    // A port set in the environment could be another run's: only VERIFY_PR_NO_LOCK=1 keeps it.
+    const replaced = Object.keys(held.env).filter((name) => process.env[name] && process.env[name] !== held.env[name]);
+    if (replaced.length > 0) console.log(`[verify-pr]   replaced from the environment: ${replaced.map((name) => `${name}=${process.env[name]}`).join(" ")}`);
+  };
+  /** The slot of the last step, so the next step gets the same ports when it is free. */
+  let lastSlot: number | null = null;
+  let tookSlot = false;
+  /**
+   * Take a slot for one step, or every slot for a step that cannot share the
+   * machine (`alone`). The run holds no slot between steps: a step that needs
+   * every slot then waits only for the steps in progress, not for whole runs,
+   * and a waiting run gets in at the next step boundary. Returns true when it
+   * waited: the stored passes can be different after the wait.
+   */
+  const takeSlot = async (step: Step): Promise<boolean> => {
     if (noLock || lock) return false;
-    lock = await acquireLock();
-    return true;
+    const all = step.alone && slots > 1 ? { keep: lastSlot ?? 1, why: `${step.label} ${step.alone}` } : undefined;
+    lock = await acquireLock({ ...slotOptions, prefer: lastSlot, ...(all ? { all } : {}) });
+    tookSlot = true;
+    if (lock.slot !== lastSlot) useLease(lock.slot);
+    lastSlot = lock.slot;
+    return lock.waited;
+  };
+  const releaseSlot = async () => {
+    const held = lock as HeldLock | null;
+    lock = null;
+    await held?.release();
   };
 
   let status = 0;
@@ -265,7 +382,7 @@ async function main(): Promise<void> {
     console.log(`[verify-pr] > ${step.label}: ${step.command}${decision.note ? ` (${decision.note})` : ""}`);
     // A report left by an earlier run must not be read as this run's.
     if (step.cache?.specs) rmSync(step.cache.specs.report, { force: true });
-    const code = await runStep(step, decision.env);
+    const code = await runStep(step, { ...leaseEnv, ...decision.env });
     const seconds = (Date.now() - stepStarted) / 1000;
     console.log(`[verify-pr] < ${step.label}: ${code === 0 ? "passed" : `FAILED (exit ${code})`} in ${seconds.toFixed(0)}s`);
     try {
@@ -282,13 +399,15 @@ async function main(): Promise<void> {
   let deferred: Step[] = [];
   steps: for (const step of steps) {
     let decision = decide(state, step);
-    if (decision.action === "run" && !step.free && (await takeLock())) decision = decide(state, step);
+    if (decision.action === "run" && !step.free && (await takeSlot(step))) decision = decide(state, step);
     // A pass against a server from an unknown tree says nothing about this tree: it is not stored.
-    if (decision.action === "run" && step.reusesPort && (await listening(step.reusesPort()))) {
-      console.log(`[verify-pr] ! ${step.label}: a server that this run did not start is on port ${step.reusesPort()}; the suite uses it, so no pass is stored`);
+    const reused = step.reusesPort?.({ ...process.env, ...leaseEnv });
+    if (decision.action === "run" && reused !== undefined && (await listening(reused))) {
+      console.log(`[verify-pr] ! ${step.label}: a server that this run did not start is on port ${reused}; the suite uses it, so no pass is stored`);
       decision = NO_DECISION;
     }
     if (decision.action === "skip") {
+      await releaseSlot();
       console.log(`[verify-pr] = ${step.label}: ${decision.note}; skipped`);
       if (step.cache?.artifact) deferred.push(step);
       continue;
@@ -296,16 +415,20 @@ async function main(): Promise<void> {
     for (const earlier of deferred) {
       console.log(`[verify-pr]   ${step.label} runs, so ${earlier.label} runs first (its output is needed)`);
       status = await execute(earlier, NO_DECISION);
-      if (status !== 0) break steps;
+      if (status !== 0) {
+        await releaseSlot();
+        break steps;
+      }
     }
     deferred = [];
     status = await execute(step, decision);
+    await releaseSlot();
     if (status !== 0) break;
   }
   console.log(`[verify-pr] ${status === 0 ? "PASSED" : "FAILED"} in ${((Date.now() - started) / 1000).toFixed(0)}s`);
   writeFileSync(exitFile, `${status}\n`, "utf8");
-  if (!lock && !noLock) console.log("[verify-pr] no step needed the machine-wide lock");
-  await (lock as HeldLock | null)?.release();
+  if (!tookSlot && !noLock) console.log("[verify-pr] no step needed a check slot");
+  await releaseSlot();
   process.exitCode = status;
 }
 

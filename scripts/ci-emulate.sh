@@ -33,18 +33,20 @@ fi
 
 root="$(git rev-parse --show-toplevel)"
 
-# One heavy check at a time on this machine: overlapping emulations starve each
-# other (crashed pages, navigation timeouts), and so does a parallel verify:pr.
-# The lock in scripts/verify-lock.ts waits and prints who holds it.
-# CI_EMULATE_NO_LOCK=1 skips it.
+# One emulation at a time: one asks for 16 GB, more than Docker's VM usually
+# has, and overlapping emulations crash pages and time out navigations. An
+# emulation also takes one of the machine's check slots, which verify:pr runs
+# share (scripts/verify-lock.ts, docs/features/verify-slots.md). A waiter
+# prints who holds the emulation lock or the slots. CI_EMULATE_NO_LOCK=1
+# skips both.
 if [ -z "${CI_EMULATE_NO_LOCK:-}" ] && [ -z "${CI_EMULATE_LOCKED:-}" ]; then
   export CI_EMULATE_LOCKED=1
-  exec "$root/node_modules/.bin/tsx" "$root/scripts/verify-lock.ts" ci-emulate -- "$0" "$@"
+  exec "$root/node_modules/.bin/tsx" "$root/scripts/verify-lock.ts" ci-emulate --emulation -- "$0" "$@"
 fi
 cpus="${CI_EMULATE_CPUS:-0-3}"
 # A hosted runner has 16 GB; Docker Desktop may have less, and two emulations
-# at once then overcommit it (crashed pages, navigation timeouts). Run one at
-# a time, or lower this.
+# at once then overcommit it (crashed pages, navigation timeouts), so the
+# emulation lock above runs one at a time.
 memory="${CI_EMULATE_MEMORY:-16g}"
 load="${CI_EMULATE_LOAD:-0}"
 # Node sizes its default heap from the memory it sees: about 4 GB on a 16 GB

@@ -1,0 +1,262 @@
+# Feature brief: verify:pr runs side by side (port lease and check slots)
+
+**Lead:** Claude (session `infra/verify-slots`)
+**Status:** Reviewed (design review 2026-11-24); in implementation
+**Layer:** None. Developer tooling; no product behavior changes.
+
+## User outcome
+
+Many agent sessions share one laptop. Today only one `verify:pr` (or
+`scripts/ci-emulate.sh`) runs its checks at a time, so a run with real work
+waits for every run before it. Measured on 2026-11-24: waits of 1040 s, 1061 s
+and 1171 s before 114 s to 1588 s of work.
+
+After this change, two or more runs from different worktrees run at the same
+time on their own ports. A run waits only when every check slot of the machine
+is in use, and the waiting run prints who holds the slots.
+
+## Scope
+
+**Included:**
+
+- Check slots in place of the one-holder lock in `scripts/verify-lock.ts`. The
+  number is a constant default from the measurement below;
+  `VERIFY_PR_SLOTS` sets it. Waiters keep the arrival order of B-110, and the
+  kernel releases a slot when its holder exits, however it dies.
+- A port lease that comes with the slot: a block of ports for each slot, and
+  `verify:pr` gives each step the port variables of its block.
+- `scripts/ci-emulate.sh` takes one slot, and keeps one emulation at a time
+  (Docker's VM on this machine has 8 GB; one emulation asks for 16 GB).
+
+**Excluded:**
+
+- A hosted-runner gate on branches (not approved by the owner).
+- Changes to the lint or typecheck tools (not approved by the owner).
+- New concurrency inside a suite (more Playwright workers, more shards).
+
+## Undo
+
+None. The feature adds no authoring action.
+
+## What shares the machine today (sweep, 2026-11-24)
+
+Every suite that `verify:pr` runs already reads a variable for each port it
+binds. Nothing sets them, so every run uses the defaults and two runs collide.
+
+| Step | Servers it starts | Variables |
+|---|---|---|
+| knowledge | Vite dev server (reuses a server on the port when not on CI) | `KNOWLEDGE_E2E_PORT` (4176) |
+| pipeline, portal | viewer test build, capture test build, test API, Poly Haven and Poly Pizza stand-ins | `E2E_BASE_URL` (3174), `E2E_CAPTURE_URL` (5175), `E2E_API_PORT` (3001), `E2E_POLYHAVEN_PORT` (3199), `E2E_POLYPIZZA_PORT` (3198) |
+| usdz-tools | capture test build (`E2E_CAPTURE_ONLY=1`) | `E2E_CAPTURE_URL` |
+| xr-viewer | viewer test build | `E2E_BASE_URL` |
+| xr-capture | capture test builds: the first free port from `DEV_PORT` (5174), more servers from the next ports | `DEV_PORT` |
+| unit, solver regression, lint, typecheck, build | no fixed port (unit tests listen on port 0) | none |
+
+Shared state other than ports:
+
+- The test API makes a new SQLite database and upload folder in a temporary
+  directory for each start (`scripts/test-api.ts`). Nothing to change.
+- Test builds, reports and `output/` are inside each worktree. Nothing to change.
+- `CAPTURE_RUNTIME_PORT` moves the managed capture runtime; no `verify:pr` step
+  starts that runtime, so the lease does not set it.
+- Two runs in one worktree share `output/` (`verify-pr.exit`, reports, test
+  builds). So only one run at a time is permitted in a worktree.
+
+## Design decision
+
+### Slots
+
+`N` slots are `N` loopback TCP listeners, `VERIFY_PR_LOCK_PORT + k` for
+`k = 0 … N-1` (default 39417 …). A run holds slot `k` while it listens on
+that port. This keeps the properties of the old lock: binding is exclusive,
+the kernel frees the port when the process dies, and a client that connects
+reads the holder's record (now with the slot and the ports).
+
+Slot 0 is the old lock port. A worktree that still runs the old code waits for
+slot 0 only, and uses the default ports, which no new run uses. So old and new
+runs do not collide while the worktrees move to the new `main`. A new run
+tries slot 0 last, so it does not take the only slot of an old-code waiter
+while another slot is free.
+
+Arrival order stays as in B-110: one ticket queue in the git common directory.
+Only the oldest live ticket may take a slot. It takes a free slot and removes
+its ticket; then the next ticket is the oldest and takes the next free slot.
+A waiter touches its ticket on each poll (at most every 5 s). A ticket whose
+PID is dead, or that nobody touched for 60 s, is removed. This replaces the
+24-hour rule of B-110: a ticket of a dead waiter whose PID is in use again no
+longer blocks the queue for a day.
+
+`N` is `VERIFY_PR_SLOTS` when set, else a constant default of 2. A formula from
+the CPU count and the memory is not used: each run computes `N` from its own
+code and environment, so the real limit is the largest `N` that any run uses,
+and a constant makes that limit clear. `VERIFY_PR_SLOTS` must be the same in
+every run.
+
+### One run in each worktree
+
+`verify:pr` writes `output/verify-pr.pid` with an exclusive create. When the
+file names a live `verify-pr` process, the second run exits with code 2 and a
+message. A PID of a dead run (or a PID in use by a different program) is
+replaced. `--dry-run` writes nothing.
+
+### Steps of a killed run
+
+Each step runs in its own process group. SIGINT, SIGTERM and SIGHUP stop the
+groups, as before. A `kill -9` runs no handler, so a small guard process holds
+a pipe from `verify:pr` and gets the group of each running step. When the pipe
+closes, the guard sends SIGTERM to each group, then SIGKILL after 5 s. So the
+servers of a killed run do not stay on its ports or load the CPU.
+
+### Port lease
+
+Slot `k` owns ports `VERIFY_PR_PORT_BASE + 100 k` to `+ 99` (default base
+42000, under the 49152 where macOS starts its ephemeral ports):
+
+| Offset | Variable |
+|---|---|
+| 0 | `E2E_BASE_URL=https://localhost:<port>` |
+| 1 | `E2E_API_PORT` |
+| 2 | `E2E_CAPTURE_URL=https://127.0.0.1:<port>/` |
+| 3 | `E2E_POLYPIZZA_PORT` |
+| 4 | `E2E_POLYHAVEN_PORT` |
+| 5 | `KNOWLEDGE_E2E_PORT` |
+| 50 | `DEV_PORT` (capture XR; its extra servers use the next ports) |
+
+`verify:pr` gives these variables to each step it runs, in place of values in
+the environment: a port in the environment can be another run's, so the lease
+always wins. Only `VERIFY_PR_NO_LOCK=1` (no slot, no lease) lets the suites use
+the environment's values or their defaults.
+
+The variables go to the steps only, not into `verify:pr`'s own environment,
+from which the result cache computes its keys. So the keys do not change from
+slot to slot. Two notes on that:
+
+- The cache leaves the port variables out of the key (`NEUTRAL_ENV`) and keys
+  a `*_URL` value without its local port, so a pass from slot 0 also skips the
+  step in slot 1.
+- The capture test build for the viewer's suites is made for its capture
+  origin (`VITE_CAPTURE_ORIGIN`, from `E2E_CAPTURE_URL`), and
+  `test-build.mjs` keeps one build folder for each origin. So the first run in
+  a slot builds that variant once (about 20 s); later runs in the same slot
+  and worktree use it.
+
+After a run binds a free slot, it probes the slot's ports. When a process
+listens on one of them (a server left by a killed run, or another program),
+the run releases that slot and prints the port and the process. When every
+slot is unusable in this way, the run waits and prints the notes until a port
+is free; it does not stop.
+
+### A slot for each step, and steps that take every slot
+
+A run holds a slot only while one of its steps runs. It takes a slot before
+each step that runs and is not `free`, and releases it after the step. For the
+next step it asks for the same slot first, so the ports (and the capture test
+build of that origin) stay the same. Two reasons:
+
+- A step that cannot share the machine (`alone` in `STEPS`) takes every slot.
+  If runs held their slot for the whole run, such a step would wait until
+  every other run ended (about 25 minutes for a full run).
+- A run that waits gets in at the next step boundary of a run in progress, not
+  at its end.
+
+To take every slot, the run first holds no slot, then waits in the same queue.
+When its ticket is first, it binds each slot that becomes free and keeps it
+until it has all of them. Only the first ticket binds, and no run asks for
+more slots while it holds one, so two such runs never wait for each other.
+
+`xr-capture` is `alone`: it runs checks bound to real time (below). The
+viewer's suites (pipeline, portal, xr-viewer) share the machine; they run
+slower, and they pass.
+
+## Measurement (2026-11-24)
+
+Two worktrees, on moved ports (42000 and 42100), the suites started directly
+under the old lock, so no other `verify:pr` ran at the same time. Other
+sessions loaded the machine too (renders, a Quick Look conversion, and during
+pair 2 an authoring review left without its parent, at 3.5 CPUs for 47
+minutes). Machine: 10 CPUs, 32 GB.
+
+| Pair | Suite | Alone (stored passes) | Side by side | Result |
+|---|---|---|---|---|
+| 1: pipeline ∥ capture XR, then xr-viewer (load mean 45, maximum 61) | pipeline | about 770 s | 1357 s | passed |
+| | xr-capture | about 165 s | 293 s | FAILED: mic-mouth, "only 2 or 3 frames (the page ran too slowly to judge)" |
+| | xr-viewer | about 531 s | 1017 s | passed |
+| 2: capture XR ∥ capture XR (load mean 111, maximum 217) | xr-capture (A) | about 165 s | 1608 s | FAILED: mic-mouth, height, terrain, ui, held-states, take |
+| | xr-capture (B) | about 165 s | 1562 s | FAILED: ar-record (`marks-low-fps`), mic-mouth |
+
+What this shows:
+
+- Capture XR has checks bound to real time. Mic-mouth plays real sound through
+  an `AudioContext` and samples the face on each animation frame; with fewer
+  than 4 frames in a part of the sound it fails as too slow. Ar-record checks
+  its camera keys per second. These checks are correct; they need the CPU. So
+  `xr-capture` takes every slot. Pair 2 ran under a load from outside the
+  slots as well, so its many timeouts do not measure two capture runs alone;
+  pair 1 at load 45 is enough to show the failure.
+- The viewer's suites pass side by side, at about 1.8 times their time alone.
+  Pair 1 took 1357 s in all, against about 1466 s for the same suites one
+  after the other. On this machine two heavy runs give little more
+  throughput. The gain is the wait: a short run no longer waits about 20
+  minutes behind a long one.
+- Slots: 2 by default. More than two heavy steps would slow each one more,
+  with no gain in throughput.
+
+## Acceptance criteria
+
+- [ ] Two full `verify:pr --no-cache` runs from two worktrees, started
+      together, both pass, three times in sequence. The wall time of each is
+      in this brief beside the wall time of one run alone.
+- [ ] A run prints its slot and its ports. A waiting run prints who holds
+      each slot.
+- [ ] A run whose holder is killed with `kill -9` gives its slot to the next
+      waiter, in arrival order, and its steps stop.
+- [ ] A step that takes every slot waits only for the steps in progress, and
+      a run that came after it does not pass it.
+- [ ] `scripts/ci-emulate.sh` takes a slot, and a second emulation waits for
+      the first.
+- [ ] `pnpm run doctor` and `pnpm run verify:pr` pass. The lines about the
+      lock and the ports in `AGENTS.md` and `AGENT_CONTRACT.md` agree with
+      the code.
+- [ ] A proof video shows two runs in progress at the same time and both
+      results.
+
+## Failure cases considered
+
+| Failure case | Prevention or evidence |
+|---|---|
+| Two runs bind the same port | Each slot has its own block; only the slot holder uses it |
+| A killed run leaves a server on its block | The probe skips that slot and names the process |
+| A holder dies with `kill -9` | The kernel closes its listener; the next waiter takes the slot |
+| A later waiter passes an earlier one | One ticket queue; only the oldest live ticket takes a slot |
+| A worktree on old code | It uses slot 0 and the default ports; new runs use neither, and try slot 0 last |
+| Two runs in one worktree overwrite `output/` | `output/verify-pr.pid`; the second run exits with a message |
+| `verify:pr` is killed with `kill -9`; its steps stay | The guard process stops each step's group when its pipe closes |
+| A dead waiter's PID is in use again | Tickets have a heartbeat; an untouched ticket is removed after 60 s |
+| A port in the environment is another run's | The lease always wins; only `VERIFY_PR_NO_LOCK=1` keeps environment values |
+| Two runs load the CPU so much that timing checks fail (B-039) | 2 slots; `xr-capture` (real-time checks) takes every slot; the measurement above |
+| A step that needs every slot waits for whole runs | A run holds a slot only while a step runs |
+| Two runs that need every slot wait for each other | A run holds no slot while it waits for all; only the first ticket binds |
+| Two emulations overcommit Docker's 8 GB VM | A separate one-holder lock for emulations, plus one slot |
+| The lease changes the cache key | The variables go to the step only; the cache reads the parent environment |
+| Knowledge reuses another worktree's dev server | Each run has its own `KNOWLEDGE_E2E_PORT` |
+
+## Ownership
+
+| Role | Owner | Files or modules |
+|---|---|---|
+| Lead and implementer | Claude (`infra/verify-slots`) | `scripts/verify-lock.ts`, `scripts/verify-pr.ts`, `scripts/ci-emulate.sh`, `AGENTS.md`, `AGENT_CONTRACT.md`, this brief |
+| Design reviewer | `design-reviewer` subagent (Opus) | Read-only review of this brief |
+| Independent verifier | `verifier` subagent (Opus) and a code review of the diff | Read-only verification |
+
+## Test plan and evidence
+
+| Acceptance criterion | Workflow or command | Inspectable artifact/result |
+|---|---|---|
+| Two parallel runs pass, three times | Two `verify:pr --no-cache` from two worktrees, started together | Logs and wall times (pending) |
+| Slot and ports printed; waiters print holders | Three runs with `VERIFY_PR_SLOTS=2` | Log lines (pending) |
+| `kill -9` hands the slot on | Scratch check with three holders | Transcript (pending) |
+| ci-emulate takes a slot | `scripts/ci-emulate.sh` beside a run | Log lines (pending) |
+
+## Physical-device limits
+
+None. Developer tooling on the local machine.
