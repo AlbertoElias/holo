@@ -139,7 +139,8 @@ function listener(port: number): string {
 function canBind(port: number, host: string): Promise<boolean> {
   return new Promise((resolve) => {
     const server = net.createServer();
-    server.once("error", () => resolve(false));
+    // A host without IPv6 has no ::1 to bind, and so no server on it.
+    server.once("error", (error: NodeJS.ErrnoException) => resolve(error.code === "EADDRNOTAVAIL" || error.code === "EAFNOSUPPORT"));
     server.listen({ host, port, exclusive: true }, () => server.close(() => resolve(true)));
   });
 }
@@ -148,8 +149,8 @@ function canBind(port: number, host: string): Promise<boolean> {
 export async function busyPorts(lease: PortLease): Promise<string[]> {
   const busy: string[] = [];
   for (const port of lease.probe) {
-    // The suites bind 127.0.0.1, localhost or every interface.
-    if ((await canBind(port, "127.0.0.1")) && (await canBind(port, "0.0.0.0"))) continue;
+    // The suites bind 127.0.0.1, localhost (::1 first on macOS) or every interface.
+    if ((await canBind(port, "127.0.0.1")) && (await canBind(port, "0.0.0.0")) && (await canBind(port, "::1"))) continue;
     const who = listener(port);
     busy.push(`${port}${who ? ` by ${who}` : ""}`);
   }
@@ -265,7 +266,7 @@ function isFirst(dir: string, mine: string): boolean {
     if (fresh && Number.isInteger(pid) && pid > 0 && alive(pid)) return false;
     fs.rmSync(path.join(dir, name), { force: true });
   }
-  // My ticket is gone (removed by hand): do not wait for ever.
+  // My ticket is gone (the caller writes it again on its next poll): do not wait for ever.
   return true;
 }
 
@@ -326,10 +327,20 @@ export async function acquireLock(options: AcquireOptions = {}): Promise<HeldLoc
       const now = new Date();
       fs.utimesSync(ticketPath, now, now);
     } catch {
-      // removed by hand: isFirst then lets this run go
+      // Removed: by hand, or by a waiter that found it stale (all clocks jump
+      // after the machine sleeps). The same name keeps this run's place, and a
+      // waiter with no ticket would not keep the arrival order.
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(ticketPath, `${JSON.stringify(owner)}\n`);
     }
     const first = isFirst(dir, ticket);
     const notes: string[] = [];
+    if (!first && held.size > 0) {
+      // Only the first ticket may keep slots; else two waiters for every slot
+      // could each keep some and wait for each other for ever.
+      for (const server of held.values()) server.close();
+      held.clear();
+    }
     if (first && options.all) {
       const keep = options.all.keep;
       // The first ticket binds each free slot and keeps it until it has them all.

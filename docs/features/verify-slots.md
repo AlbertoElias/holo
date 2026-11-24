@@ -236,6 +236,8 @@ What this shows:
 | Two runs load the CPU so much that timing checks fail (B-039) | 2 slots; `xr-capture` (real-time checks) takes every slot; the measurement above |
 | A step that needs every slot waits for whole runs | A run holds a slot only while a step runs |
 | Two runs that need every slot wait for each other | A run holds no slot while it waits for all; only the first ticket binds |
+| A live waiter's ticket is removed as stale (the machine slept; all ticket times jump) | The waiter writes its ticket again under the same name, so it keeps its place; a waiter that is not first closes the slots it holds (code review, 2026-11-24: before this fix, two waiters for every slot could each keep one slot; `output/slots/stale-check.ts` showed the deadlock, and 8 of 8 trials pass after it) |
+| A server left by a killed run listens only on `::1` (Vite on `localhost` on macOS) | The port probe also binds `::1`; a host without IPv6 counts as free |
 | Two emulations overcommit Docker's 8 GB VM | A separate one-holder lock for emulations, plus one slot |
 | The lease changes the cache key | The variables go to the step only; the cache reads the parent environment |
 | Knowledge reuses another worktree's dev server | Each run has its own `KNOWLEDGE_E2E_PORT` |
