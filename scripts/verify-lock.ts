@@ -172,6 +172,8 @@ function currentOwner(label: string): LockOwner {
 function tryListen(port: number, owner: () => LockOwner): Promise<net.Server | null> {
   return new Promise((resolve, reject) => {
     const server = net.createServer((socket) => {
+      // A waiter that gave up resets the connection; that must not stop the holder.
+      socket.on("error", () => {});
       socket.end(`${JSON.stringify(owner())}\n`);
     });
     server.once("error", (error: NodeJS.ErrnoException) => {
@@ -290,7 +292,8 @@ export interface AcquireOptions {
   describeSlot?: (slot: number) => Partial<LockOwner>;
   /**
    * Take every slot, for a step that cannot share the machine, and use the
-   * ports of slot `keep`. The caller must hold no slot while it waits, so two
+   * ports of slot `keep` (of another slot when a left-over server holds those
+   * ports; the result names the slot). The caller must hold no slot while it waits, so two
    * such runs never wait for each other's slots.
    */
   all?: { keep: number; why: string };
@@ -318,10 +321,13 @@ export async function acquireLock(options: AcquireOptions = {}): Promise<HeldLoc
   process.once("exit", dropTicket);
   /** With `all`: the slots this waiter binds while it waits for the rest. */
   const held = new Map<number, net.Server>();
+  /** With `all`: the holder records of those slots (they name the ports in use). */
+  const records: LockOwner[] = [];
   // Slot 0 last: a waiter on old code takes only slot 0 (see the header).
   const order = [...Array.from({ length: slots - 1 }, (_, k) => k + 1), 0];
   const prefer = options.prefer;
-  if (prefer !== undefined && prefer !== null && prefer < slots) order.sort((a, b) => Number(b === prefer) - Number(a === prefer));
+  // Slot 0 stays last even for a run that had it: old-code waiters can use only slot 0.
+  if (prefer !== undefined && prefer !== null && prefer > 0 && prefer < slots) order.sort((a, b) => Number(b === prefer) - Number(a === prefer));
   for (;;) {
     try {
       const now = new Date();
@@ -340,19 +346,36 @@ export async function acquireLock(options: AcquireOptions = {}): Promise<HeldLoc
       // could each keep some and wait for each other for ever.
       for (const server of held.values()) server.close();
       held.clear();
+      records.length = 0;
     }
     if (first && options.all) {
-      const keep = options.all.keep;
       // The first ticket binds each free slot and keeps it until it has them all.
       for (const slot of order) {
         if (held.has(slot)) continue;
-        const record: LockOwner = { ...owner, slot, slots, ...options.describeSlot?.(keep), label: `${label} (every slot: ${options.all.why})` };
+        const record: LockOwner = { ...owner, slot, slots, ...options.describeSlot?.(options.all.keep), label: `${label} (every slot: ${options.all.why})` };
         const server = await tryListen(port + slot, () => record);
-        if (server) held.set(slot, server);
+        if (server) {
+          held.set(slot, server);
+          records.push(record);
+        }
       }
       if (held.size === slots) {
-        const unusable = options.usable ? await options.usable(keep) : null;
+        // Use the ports of slot `keep` if it can, else of any slot whose ports are free.
+        let keep = options.all.keep;
+        let unusable: string | null = null;
+        for (const slot of [options.all.keep, ...order.filter((k) => k !== options.all!.keep)]) {
+          const why = options.usable ? await options.usable(slot) : null;
+          if (!why) {
+            keep = slot;
+            unusable = null;
+            break;
+          }
+          unusable ??= why;
+          notes.push(`slot ${slot + 1} is free but cannot be used: ${why}`);
+        }
         if (!unusable) {
+          notes.length = 0;
+          for (const record of records) Object.assign(record, options.describeSlot?.(keep));
           dropTicket();
           process.off("exit", dropTicket);
           const waited = waitedSince ? ` after ${((Date.now() - waitedSince) / 1000).toFixed(0)}s of waiting` : "";
@@ -367,10 +390,10 @@ export async function acquireLock(options: AcquireOptions = {}): Promise<HeldLoc
             }
           };
         }
-        // Its ports are taken: holding every slot would stop all other runs.
+        // No slot's ports are free: holding every slot would stop all other runs.
         for (const server of held.values()) server.close();
         held.clear();
-        notes.push(`slot ${keep + 1} is free but cannot be used: ${unusable}`);
+        records.length = 0;
       }
     } else if (first) {
       for (const slot of order) {

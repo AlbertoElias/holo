@@ -28,7 +28,8 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
 ### B-091 — verify:pr: the pipeline Playwright run does not exit after test timeouts
 
 - **Area:** `test:smoke:pipeline` (`@holoim/web` `test:e2e:pipeline`, Playwright teardown), `verify:pr` lock
-- **Severity:** P2 (a stuck run holds the machine-wide check lock, so every other `verify:pr` waits)
+- **Severity:** P2 (a stuck run holds a check slot, so every step that needs every slot, and every run
+  queued behind it, waits)
 - **Observed:** 2026-11-22, two runs: `verify:pr` on `bug/statue-off-centre` (pid 79871) and one in the
   story session.
 - **Evidence (`bug/statue-off-centre`):** the machine was overloaded (CPU 2% idle, 88 MB unused; `build`

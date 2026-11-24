@@ -135,8 +135,8 @@ hosted CI is still a defect to explain, not something to rerun.
   `scripts/verify-pr.ts` in step with the CI jobs. `verify:pr` and
   `ci-emulate.sh` runs share the machine's check slots (2 by default;
   `VERIFY_PR_SLOTS` sets the count, the same in every run). Each slot owns a
-  block of 100 ports from `VERIFY_PR_PORT_BASE` (default 42000): slot 1 has
-  42100-42199. A run takes a slot for each step that runs and releases it
+  block of 100 ports from `VERIFY_PR_PORT_BASE` (default 42000): the log's
+  "slot 1" has 42000-42099, "slot 2" has 42100-42199. A run takes a slot for each step that runs and releases it
   after the step; it asks for the same slot again, so its ports stay the
   same. `xr-capture` takes every slot (its real-time checks fail as too slow
   beside another heavy step). The run prints its slot and its ports, and gives each step

@@ -67,7 +67,8 @@ Shared state other than ports:
 ### Slots
 
 `N` slots are `N` loopback TCP listeners, `VERIFY_PR_LOCK_PORT + k` for
-`k = 0 … N-1` (default 39417 …). A run holds slot `k` while it listens on
+`k = 0 … N-1` (default 39417 …). This brief counts slots from 0, as the code
+does; the log counts from 1 ("holding slot 1 of 2" is slot 0, ports 42000-42099). A run holds slot `k` while it listens on
 that port. This keeps the properties of the old lock: binding is exclusive,
 the kernel frees the port when the process dies, and a client that connects
 reads the holder's record (now with the slot and the ports).
@@ -237,6 +238,9 @@ What this shows:
 | A step that needs every slot waits for whole runs | A run holds a slot only while a step runs |
 | Two runs that need every slot wait for each other | A run holds no slot while it waits for all; only the first ticket binds |
 | A live waiter's ticket is removed as stale (the machine slept; all ticket times jump) | The waiter writes its ticket again under the same name, so it keeps its place; a waiter that is not first closes the slots it holds (code review, 2026-11-24: before this fix, two waiters for every slot could each keep one slot; `output/slots/stale-check.ts` showed the deadlock, and 8 of 8 trials pass after it) |
+| A waiting reader resets its connection to a slot holder | The holder ignores socket errors; before, the `verify:pr` that held the slot could exit on ECONNRESET (verifier, 2026-11-24) |
+| A left-over server holds the ports of the slot an every-slot step keeps | The step uses the ports of another slot whose ports are free; before, it bound and released every slot each second and stopped all runs (verifier, 2026-11-24; `output/slots/keep-check.ts`) |
+| A run that had slot 0 asks for it first at its next step | `prefer` never moves slot 0 forward: old-code waiters can use only slot 0 |
 | A server left by a killed run listens only on `::1` (Vite on `localhost` on macOS) | The port probe also binds `::1`; a host without IPv6 counts as free |
 | Two emulations overcommit Docker's 8 GB VM | A separate one-holder lock for emulations, plus one slot |
 | The lease changes the cache key | The variables go to the step only; the cache reads the parent environment |
@@ -258,6 +262,21 @@ What this shows:
 | Slot and ports printed; waiters print holders | Three runs with `VERIFY_PR_SLOTS=2` | Log lines (pending) |
 | `kill -9` hands the slot on | Scratch check with three holders | Transcript (pending) |
 | ci-emulate takes a slot | `scripts/ci-emulate.sh` beside a run | Log lines (pending) |
+
+## Known limits
+
+- After `kill -9` of `verify:pr`, the guard stops each step's process group.
+  Playwright starts its web servers in their own groups, so they can stay on
+  the slot's ports (as in B-091). The port probe then skips that slot for
+  one-slot steps, and an every-slot step uses another slot's ports. With 2
+  slots and both blocks held, runs wait until the servers are stopped by hand.
+- `claimWorktree` has a short window: two runs started in the same
+  millisecond in one worktree, with a stale PID file, can both start.
+- While worktrees still run the old code, an old-code `ci-emulate.sh` takes
+  only port 39417 and a new-code one takes 39416 and a slot, so one of each
+  can run at the same time. This ends when every worktree has the new `main`.
+- `release()` waits for open connections to the slot port to end; a reader
+  that never closes its connection delays the release.
 
 ## Physical-device limits
 
