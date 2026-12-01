@@ -148,7 +148,9 @@ hosted CI is still a defect to explain, not something to rerun.
   place of values in the environment. When every slot is in use, a run waits
   and prints each holder's PID, branch, worktree and ports; it takes a slot
   when a holder exits, however it dies. Waiters get a slot in arrival order (a
-  ticket queue in the git common directory). A free slot whose ports another
+  ticket queue in the git common directory; a worktree that still runs the
+  code from before the slots has its own queue, so between the two the order
+  is not kept). A free slot whose ports another
   process holds (a server left behind) is not used, and the waiter names the
   process. Only one run at a time in a worktree; a second exits with a
   message. `VERIFY_PR_NO_LOCK=1` takes no slot and no ports. See

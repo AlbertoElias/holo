@@ -411,7 +411,8 @@ export async function acquireLock(options: AcquireOptions = {}): Promise<HeldLoc
         dropTicket();
         process.off("exit", dropTicket);
         const waited = waitedSince ? ` after ${((Date.now() - waitedSince) / 1000).toFixed(0)}s of waiting` : "";
-        log(`[${label}] holding slot ${slot + 1} of ${slots} (127.0.0.1:${port + slot})${waited}`);
+        // A one-holder lock (the emulation lock) is not a check slot: name it by `what`.
+        log(`[${label}] holding ${slots === 1 && options.what ? options.what : `slot ${slot + 1} of ${slots}`} (127.0.0.1:${port + slot})${waited}`);
         return {
           owner: record,
           slot,
@@ -428,8 +429,8 @@ export async function acquireLock(options: AcquireOptions = {}): Promise<HeldLoc
       if (holder === "free") continue;
       holders.push(
         holder === "foreign"
-          ? `slot ${slot + 1}: port ${port + slot} is held by a process that is not verify:pr; free it or set VERIFY_PR_LOCK_PORT`
-          : `slot ${slot + 1}: ${describe(holder)}`
+          ? `${slots === 1 ? "holder" : `slot ${slot + 1}`}: port ${port + slot} is held by a process that is not verify:pr; free it or set VERIFY_PR_LOCK_PORT`
+          : `${slots === 1 ? "holder" : `slot ${slot + 1}`}: ${describe(holder)}`
       );
     }
     const ahead = first ? "" : "; an earlier run is first in the queue";

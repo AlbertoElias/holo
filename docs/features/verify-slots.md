@@ -345,6 +345,21 @@ lock of the main checkout, with `VERIFY_PR_LOCK_PORT=39600`.
 | Every-slot step order | `output/slots/accept-locks.sh`, second part | `output/slots/accept-locks.log` |
 | ci-emulate takes a slot; a second one waits | `output/slots/accept-emulate.sh`: `scripts/ci-emulate.sh true` from two worktrees (test lock port 39870) | `output/slots/emulate-a.log`, `emulate-b.log` |
 
+## Independent verification (2026-12-01)
+
+No other vendor had quota, so two Claude lenses ran in fresh contexts.
+
+- Code review of the diff (`/code-review high`): one important finding (the
+  last exit file was removed after the fetch, so a watcher could read the
+  last run's status) and two nits are fixed in `7f3ae3ce75bc`. Two nits are
+  known limits below (the reused PID, the old-code queue).
+- `verifier` subagent (Opus), given only this brief and the diff range: it
+  passed criteria 2 to 5 with its own probes and found no defect above low.
+  Its three low findings: the every-slot waiter binds and frees all slots
+  while no block is usable (a known limit below); the emulation lock logged
+  "slot 1 of 1" (now "holding the Docker emulation lock"); the arrival-order
+  line in `AGENT_CONTRACT.md` did not name the old-code queue (fixed).
+
 ## Known limits
 
 - After `kill -9` of `verify:pr`, the guard stops each step's process group.
@@ -352,6 +367,9 @@ lock of the main checkout, with `VERIFY_PR_LOCK_PORT=39600`.
   the slot's ports (as in B-091). The port probe then skips that slot for
   one-slot steps, and an every-slot step uses another slot's ports. With 2
   slots and both blocks held, runs wait until the servers are stopped by hand.
+  While it waits, a first waiter for every slot binds every slot and frees it
+  again about once a second, so readers see it as a holder on and off
+  (verifier, 2026-12-01).
 - `claimWorktree` has a short window: two runs started in the same
   millisecond in one worktree, with a stale PID file, can both start.
 - A PID file left by a run killed with `kill -9` can name a PID that a
