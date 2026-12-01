@@ -68,3 +68,11 @@ contract on purpose.
   or splats are considered?
 - Does the existing GLTF path carry the result, or does a splat need a
   second format?
+
+## Supporting research
+
+- [3D object generation & mobile capture investigation](../research/3d-capture-and-generation.md)
+  (2026-12-01): tool-by-tool evaluation of Polycam, Scaniverse, Luma,
+  RealityScan, Hyperscape, SAM 3D, SpAItial, and current text/image-to-3D
+  alternatives, plus how they compose in HoloIM's `HOLOIM_place` +
+  `HOLOIM_objects` pipeline.
