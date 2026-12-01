@@ -3,6 +3,127 @@
 Closed entries moved from `BUGS.md` so the live tracker stays scannable.
 `BUGS.md` remains the authority for open, verified defects.
 
+### B-114 — CI: packages.microsoft.com answers 403 and the Playwright browser install fails
+
+- **Area:** CI (`scripts/ci-apt.sh`, called by `.github/actions/setup`)
+- **Severity:** P2 (two red `main` runs; no product effect)
+- **Observed:** 2026-11-27, hosted run 46036780190 (8b258730, job "Portal view end-to-end") and run
+  46037776491 (b15acf58, "Viewer VR gallery … shard 2/2"): `playwright install --with-deps chromium` failed
+  with "Failed to fetch https://packages.microsoft.com/…/InRelease 403 Forbidden" and "The repository … is
+  no longer signed", exit 100. The other 24 jobs of the first run got past the same step.
+- **Cause:** the runner image lists Microsoft's apt repository, and its index is already cached. When that
+  host answers 403, `apt-get update` fails, so the install fails. The retry in `ci-apt.sh` changes only the
+  Ubuntu mirror (B-024), so it failed the same way.
+- **Fix:** before its first apt call, `ci-apt.sh` renames each apt source file that names packages.microsoft.com
+  to `*.ci-disabled`, which apt ignores. The install needs only Ubuntu's packages.
+- **Proof:** in an Ubuntu 24.04 container with the Microsoft source cached and a local server answering
+  403 for that host, the old script exits 100 with the two errors above; the new one turns the source off
+  and exits 0 on the first attempt. From a Mac the same URL returns 200: the 403 hits only runner IPs.
+
+### B-087 — VR head walk: the pelvis drops in one frame at each foot landing
+
+- **Area:** apps/capture (`VrBodySolver` pelvis height in the gait)
+- **Severity:** P3 (found by measurement, not yet seen by the owner)
+- **Observed:** 2026-11-20, on `bug/vr-legs-direction`
+- **Evidence:** `test:xr:walk-direction`, head rows, with the head moved on every XR frame. In the steady walk the hips'
+  vertical acceleration averages 1.8–4.1 m/s², but single frames at a foot landing reach 12.8 (forward), 20.7 (left),
+  16.8 (back), 20.2 (right), 18.8 and 18.6 m/s² (diagonals). The head bobs smoothly (2 cm).
+- **Expected:** the pelvis rises and falls smoothly with the stride, with no single-frame drop.
+- **Reproduction:** `pnpm --filter @holoim/capture run test:xr:walk-direction`, then the hips' vertical second
+  difference against the sample time `t` in `output/ci-walk-direction/head-samples.json`.
+- **Cause:** when the trailing planted foot ran out of reach before push-off, the pelvis reach drop's target jumped
+  about 3 cm, and its first-order ease (0.06 s) made the pelvis speed jump. On the stick walk, the recorded hips
+  bob's sharp heel-strike dip added to it.
+- **Fix:** the reach drop follows its target on a critically damped spring (ω 30 rad/s while the drop grows, 14 while it shrinks), and the recorded bob that
+  only the VR solver reads is smoothed (circular Gaussian, σ 6 samples). The walk-direction check fails a phase
+  whose hips move more than 12 m/s² up or down in one frame.
+- **Proof:** head 14.0–20.0 → 5.1–10.7 m/s², stick 16.3–27.2 → 5.3–9.3 m/s²; the new gate fails all 12 rows on the
+  old solver. Brief: `docs/features/archive/vr-motion-gaps.md`.
+
+### B-111 — Authored face: held lids cover the iris when the eyes look up (goodbye white eyes)
+
+- **Area:** apps/capture (`scripts/authoring/lib/direct.ts` the face pass, `scripts/authoring/lib/eye-view.ts`)
+- **Severity:** P2 (the owner saw white eyes in the goodbye piece)
+- **Observed:** 2026-11-24, goodbye v39 at 4.9 to 6.1 s: her eyes show only white.
+- **Evidence:** at 5.2 s her eyeBlink is 0.53 (held 0.2 and eyes-down 0.55 × 0.6), while the look of beat r-after turns
+  the gaze up. The upper lid covers the iris. The eyes bar passed, because the eye meter measured open lids.
+- **Cause:** the director had no lid-gaze coupling. A held blink stayed the same at any gaze pitch, and the eye meter
+  sampled the aperture with the lids open.
+- **Fix:** `eyeView` measures the eye aperture at five blink levels. `blinkCap(view, pitch)` gives the largest held
+  blink that keeps the pupil in view at that pitch, and the face pass lowers a held blink (below `BLINK_SHUT` 0.85) to
+  that cap. A full blink and the life blink do not change. `EyeMeter.sample` now uses the held lids, so the eyes bar
+  sees what the card shows.
+- **Proof:** goodbye v40 (the same sheet): the only morph change is her eyeBlink L/R at 4.90 to 6.10 s; renders at 4.9,
+  5.2 and 5.6 s show the iris. The approved faces do not change: slip sO (laugh), stone sD (sad, smile, hope,
+  eyes-down) and expressions.json have max |Δ| 0.0000 on every morph channel over 169, 301 and 421 frames.
+
+### B-100 — Authored crouch: the right arm steps about 8 mm in one frame as the take starts (1.73 s)
+
+- **Area:** `apps/capture/scripts/authoring` (`lib/direct.ts` reach solve, `src/ik/ArmIkSolver.ts` reach stop)
+- **Severity:** P3 (a small draft fault; no bar sees it, the opus review saw a probable stammer at the shin)
+- **Observed:** 2026-11-23, crouch v27 to v43 (`output/authoring/gesture-proof/crouch.json`)
+- **Evidence:** from the shoulder, the right elbow and wrist move 13 mm in the frame at 1.73 s against 2 to 5 mm in the
+  frames around it (v36). The cause has two parts. (1) The wrist goal loop in the reach solve does not converge near
+  full stretch: with a whole step per round the goal swings between two arm lengths 3 mm apart, so the pose depends
+  on the round that ends the loop. Fixed in B-099: the goal moves by half the error, 16 rounds (`EFFECTOR_GAIN`);
+  the step is now 8 mm. (2) At 1.77 s the hand gets to the solver's hard stop 1 cm short of the arm's length and stops
+  there (424 mm from the shoulder). Easing the goal into that stop (tanh over 8 or 20 mm, v41 and v42) did not make
+  the step smaller and put a finger 7 mm into the ball (`arms.held.me` FAIL), so it was taken out.
+- **Expected:** the arm moves on with no one-frame step as the take starts.
+- **Reproduction:** `node --conditions=development --import tsx scripts/authoring/make.ts output/authoring/gesture-proof/crouch.json --quick`
+  in `apps/capture`, then the per-frame step of `rightElbow` and `rightWrist` less `rightShoulder` in `motion.me.json`.
+- **Cause found (2026-11-24, crouch v43 sheet, trace of the reach solve):** the elbow does not jump because of the
+  clavicle or the hint. The reach goal runs ahead of the arm. At 1.77 s the arm is at its stop (424 mm upper arm to
+  hand), and the goal continues: the effector is 5 mm short at 1.80 s, 24 mm at 1.97 s and 37 mm at 2.00 s, and then
+  it comes back to 5 mm at 2.10 s. While the arm comes straight, the bend changes fast, and the bend stops when the
+  arm is at its stop. That stop is the step. A soft stop in the solver (an exponential knee from 1 cm to 1 mm short,
+  authoring only) made it worse: the elbow steps went to 14 to 16 mm, and `arms.held.me` and `turn.me` failed. So
+  that change was taken out.
+- **Next fix:** keep the reach goal within the arm's reach while the body goes down. The hand must not leave for the
+  ball before the shoulder is low enough. Do one of these: delay the reach weight `w` against the crouch, or let the
+  trunk lean toward the goal when the goal is more than the arm's length from the shoulder. Measure the effector
+  error per frame. It must stay under about 5 mm through the take.
+- **Tried (2026-11-24, crouch-v43, `solver-regression.ts crouch-v43`, trace of the reach solve per frame):** the
+  palm point is 505 mm from the shoulder at 1.70 s and 531 mm at 1.90 s. The palm stops at about 514 mm (the
+  wrist stop at 425 mm plus the palm's offset). The error is 5.6 mm at 1.80 s, 24 mm at 1.97 s and 0.5 mm at
+  2.13 s. Baseline elbow step (per frame, from the shoulder): 8 mm at 1.77 s, then 2 mm. Largest change of the step
+  between frames: 6.3 mm.
+  - A soft limit on the point at the reach sphere (tanh knee of 3 or 6 cm below an estimated reach): the error and
+    the step did not change (the estimate was too large); turn.me 244°/s (pin 231), or smooth.me 51 % (pin 58 %)
+    with the 6 cm knee. Taken out.
+  - A lean for the point on its way (the line from the hanging hand to the goal), as well as for `e` of the goal's
+    shortfall: the error from 1.80 to 2.10 s was the same to 0.1 mm. smooth.me 18 % and turn.me 271°/s failed.
+    Taken out.
+  - Why the lean did nothing: `leanFor` measures the shoulder as the bind shoulder plus `hipsLocal`. That includes
+    the crouch's drop and its hips back, but not the crouch's forward spine lean. So `leanFor` puts the goal 82 to
+    89 cm from the shoulder through the take, while the solve's real shoulder is 77 cm from it at 1.60 s and 48 cm
+    at 2.20 s. The lean need is wrong in size and does not track the real gap.
+  - The shoulder with the crouch's and the bend's spine lean (the hips-to-shoulder vector turned forward by
+    `BEND.deg * bend + CROUCH.deg * crouch` in `leanFor`), with and without the lean for the point on its way:
+    `leanFor` now puts the goal 71 cm from the shoulder at 1.70 s and 56 cm at 2.20 s. The lean gets smaller, so
+    the hand stops short of the ball: the effector error grows to 64 mm from 2.0 s on and does not close.
+    grip.pick 66 mm, arms.held.me 17 mm and arms.support.me 3 % fail where they passed at the pin; jump.props
+    1.26 m/s (pin 1.17). The elbow step falls to 7.5 mm and its largest change to 4.1 mm. Taken out.
+  - What this shows: the take reaches the ball only because the old shoulder is too far back and the lean is too
+    large. The real lean gap is in the spine that the lean itself bends: the lean, the crouch and the bend all
+    turn the same spine bones, and `leanFor` sizes its lean before the crouch's own turn is known to the solve.
+- **Next fix:** measure the shoulder from the posed bones (pose the spine with the crouch and the bend first, read
+  the upper-arm world position, then size the lean), so the lean need is the real gap. Then re-tune
+  `COMFORT_REACH` only if the pinned cases ask for it. Measure the effector error per frame (under about 5 mm),
+  the elbow step, and guard all six pinned cases.
+- **Tried (2026-11-24, crouch-v43):** the lean sized from the posed shoulder. `leanFor` now runs after the hips,
+  the twist, the breath, the state, the bend and the crouch have posed the spine; it reads the upper arm's world
+  position, then moves the hips by its shift and turns the spine. A first estimate from the bind shoulder sets only
+  how much a sigh gives way, and does not record a shortfall.
+  - `COMFORT_REACH` 0.94 (as now): the elbow step falls from 8 mm to 7.1 mm and its largest change from 6.3 to
+    4.7 mm. grip.pick 8 mm (pin 0.3 mm) and arms.held.me 7.3 mm at 2.13 s (a finger in the ball) fail.
+  - `COMFORT_REACH` 0.90 (more lean): step 7.2 mm, change 4.9 mm; grip.pick 2.6 mm and arms.held.me 4.7 mm fail.
+  - Taken out. The step does not go below its bar, and a pinned number gets worse either way. The real shoulder
+    makes the lean smaller, and then the hand comes to the ball late and off its grip. A fix must also change how
+    the reach weight `w` comes in against the crouch (the hand does not leave until the shoulder is low enough),
+    and that changes the approved crouch v43, so it needs the owner's choice.
+- **Closed (2026-11-24):** crouch v43 stays as it is; the owner accepted it ("crouch accepter"). The 8 mm elbow step
+  at 1.77 s stays. No fix tried above kept the pinned crouch numbers, and the owner judged the take as good.
 ### B-107 — Quick Look check: the cloche refit is 9 cm off the baked cloche on walk takes
 
 - **Area:** apps/viewer-api/tools (`glb_to_usdz.py` `fit_points`, `inspect_usdz.py` cloche refit, `cloche.py`)
@@ -1714,7 +1835,7 @@ bug above.)
   the torso leaned back to reach the head. Sideways, the feet also trailed (as in B-078).
 - **Fix:** `MovementSystem` records the rig's move in `BodyTracking.carried`, and `planRoot` takes it out of the root
   plan. Side cadence and the travel-side first step as in B-078. The stick strafe moves at 65% of the forward speed
-  (`STICK_STRAFE_SHARE`), so a sideways stride can keep pace (pending owner confirmation).
+  (`STICK_STRAFE_SHARE`), so a sideways stride can keep pace (confirmed by the owner on 2026-11-27).
 - **Closed:** 2026-11-20.
 
 ### B-077 — VR head walk start: the body jumps from rest to full speed in one frame (arms pop)
@@ -2139,3 +2260,48 @@ bug above.)
   and asked for the laugh's lower lid higher (done).
 - **Not fixed (model):** the lids cannot slant and the brows do not bend (no such shapes); the grey teeth band and
   the thin lower lip at the laugh corners are in the approved mouth and stay.
+
+### B-112 — House avatar: brows in pieces, a hard fringe edge, a gap at the neck
+
+- **Found:** 2026-11-24, by the owner on a goodbye draft (her face at 5.2 s, head down, camera high). The story
+  session made the first renders.
+- **Area:** `apps/capture/scripts/authoring/house-base` (`build.py`, `dress.py`, `base.json`),
+  `apps/capture/assets/house-base`, `apps/capture/public/gltf/models/house-base.glb`, `public/look-pictures`
+- **Cause, brows:** not the camera and not the 3 mm lift. Each brow shape is "the point moved in the face's plane,
+  put back on the skin, less the rest point", and shapes add as straight lines on a face that is not flat.
+  `browDown` takes the inner end back into the socket's hollow; with `browInnerUp` added the brow is at its own
+  height again but still that deep. At rest and in each shape alone the ribbon is 0.8 mm or more clear. With
+  `browInnerUp` 1 and `browDown` 1, 40 of the 102 brow vertices are under the skin (to 8.7 mm, 40 % hidden). In the
+  "concerned" state face (inner up 0.6, down 0.3), 24 are under (1.75 mm, 21 % hidden), from every camera.
+- **Cause, fringe:** not mainly the 56 columns. In the curtain styles (wavyBob, centrePart) the curtain's flare and
+  wave were added over the face too, where the curtain has no length: a flat sheet with no thickness stood out
+  from the hairline, as far as 4 cm, with a polygon edge, and hung across the brows from a high camera. In every
+  style the front rim was a slab's corner, and a lock had 4 columns.
+- **Cause, neck:** the ease did not go to nothing all round. Only the rim vertices whose main bone is the neck or
+  the head were tapered (the sides, 0 mm). The front and the back of the rim (main bone Spine2) kept 3 to 14.6 mm
+  of ease, so the rim was on the neck in two places and off it in two, with the inside in view. The neckline also
+  went up and down in steps (z 1.382 to 1.408 m), because a plane test on face centres decides whole faces.
+- **Fix:** brows: `build.py` examines every mix of the three brow shapes (each at 0, 0.5 and 1) and, where a brow
+  point would go under the skin, the shape that goes deepest gives way (`face.browShapes.mixSteps`). Fringe:
+  `dress.py` flares and waves the curtain only where it hangs; the shell has twice the columns within 90° of the
+  front (`hair.fine`, `fineWithin`), and where no curtain hangs the thickness comes down to half in a quarter round
+  at the hairline (`rim`, `rimOver`). Neck: an opening with a `taperWhole` bone is tapered and pinned all the way
+  round, and `build.py` slides each neckline vertex along its own edge onto the collar plane, in every face shape.
+- **Proof:** brows: 0 of 102 vertices under the skin, 1.0 mm or more clear, 0 % hidden, at rest, in the concerned
+  face and in each tested mix (inner up + down at 1, with outer up, at 0.5, and 0.3 + 0.8), on the slight, medium
+  and broad builds. Fringe: no sheet in wavyBob or centrePart; no hair vertex below the top of the brows; the front
+  rim's edges 10 mm → 5 mm; examined in the six styles. Neck: the rim's clearance 0 to 14.6 mm → 0.0 mm all
+  round; 100 of 100 neckline vertices on the plane (the build stops if one cannot move); examined in clay, ink and light. `house-base.glb` 1,559,348 →
+  1,582,852 bytes (bar 1,800,000); her look (wavyBob) 1,613,284 → 1,663,428 bytes; each wardrobe 1.97 → 2.17 MB.
+- **Jumper away from the collar:** the first build of this fix also moved 40 sleeve points by 3 to 16.5 mm (medium
+  build, y 0.95 to 1.15 m, both arms), and the solver reads the arm's skin from those points: stone sD, stone sE and
+  baker left their pins. The cause was not the brows, the fringe or the whole-rim taper. It was the neckline slide.
+  The fit's rounds push each jumper point out of the body point by point, and a point in the narrow gap between the
+  arm and the side can go to one wall or the other. The smoothing carried the collar's small change to the sleeves
+  and some points went to the other wall. Now the collar's fit holds only near the collar: from `keepBeyond` (0.10
+  to 0.18 m along the cloth from the neck rim) the jumper is the one fitted without the slide and without the
+  whole-rim taper. Against the build before B-112, the medium jumper moves only above y 1.24 m (402 points, 18.4 mm
+  at the rim) and no point moves below y 1.2 m.
+- **Pins:** none moved. Every case of the solver regression (baker, crouch v43, goodbye v35, pinch v14, slip sO,
+  stone sD, stone sE) is at or under the pins of `main`.
+- **Not fixed:** the brows do not bend and the lids do not slant (no such shapes).

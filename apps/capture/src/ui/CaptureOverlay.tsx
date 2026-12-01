@@ -20,7 +20,7 @@ import {
 
 import { ObjectFinder } from './ObjectFinder';
 import { DockGlyphButton, TrayRow, useAboveDock, useTrayGlyph } from './TrayRow';
-import type { UiViewModel, XrEntryOffer } from '../types/contracts';
+import type { StageSpot, UiViewModel, XrEntryOffer } from '../types/contracts';
 import type { CaptureUiBridge } from './captureUiBridge';
 import { captureHelp, isTouchDevice } from './captureHelp';
 import { PostPanel } from './PostPanel';
@@ -62,6 +62,13 @@ function resolveNotice(state: UiViewModel): string | null {
   // Selfie mode falls back to the avatar's own face; say why, once, up top.
   const camera = isSelfieJourney() ? faceCameraProblem(state.faceCamera) : null;
   if (camera) return `${camera} The avatar keeps its own face.`;
+  if (isSelfieJourney() && state.recordingState === 'idle') {
+    if (state.bodycam.enabled && state.bodycam.status === 'starting') return 'Starting face & hand tracking…';
+    if (state.faceCamera === 'no-face') return state.bodycam.enabled ? 'Step into view so your face and hands show.' : 'Face the camera so your expressions show.';
+    if (state.faceCamera === 'tracking' && state.bodycam.enabled && state.bodycam.status === 'ready' && !state.bodycam.handsVisible) {
+      return 'Step back a little so your hands are in frame.';
+    }
+  }
   return null;
 }
 
@@ -118,14 +125,19 @@ export function CaptureOverlay({ bridge }: { bridge: CaptureUiBridge }) {
   const trayOpenedByUi = useRef(false);
   const aboveDock = useAboveDock(input);
   const selfie = touch && isSelfieJourney();
-  // In selfie mode the count waits for the camera, so the face drives the avatar from the first frame.
-  const cameraStarting = state.faceCamera === 'starting';
+  const [stageSpot, setStageSpot] = useState<StageSpot>('auto');
+  // In selfie mode the count waits for the camera (and body/hand models when enabled) so the avatar is live from frame one.
+  const cameraStarting = state.faceCamera === 'starting' || (state.bodycam.enabled && state.bodycam.status === 'starting');
   const countdown = useCountdown(3, cameraStarting, () => bridge.toggleRecording());
-  const trayGlyph = useTrayGlyph(bridge, state.tray.open, touch, trayOpenedByUi);
+  const activateSlot = (slot: number): void => {
+    if (selfie) bridge.stageTraySlot(slot, stageSpot);
+    else bridge.summonTraySlot(slot);
+  };
+  const trayGlyph = useTrayGlyph(bridge, state.tray.open, touch, trayOpenedByUi, activateSlot);
   const trayOpen = state.tray.open;
 
   const summonSlot = (slot: number): void => {
-    bridge.summonTraySlot(slot);
+    activateSlot(slot);
     trayOpenedByUi.current = false;
     bridge.setTrayOpen(false);
   };
@@ -305,11 +317,33 @@ export function CaptureOverlay({ bridge }: { bridge: CaptureUiBridge }) {
 
       <KeyHaloRing bridge={bridge} />
 
-      {flat ? <TrayRow tray={state.tray} touch={touch} input={input} armedSlot={trayGlyph.armedSlot} bottom={aboveDock} addFiles={<TrayFilesPicker bridge={bridge} tray={state.tray} input={input} />} onSummon={summonSlot} onRemove={(slot) => bridge.removeTraySlot(slot)} /> : null}
+      {flat ? (
+        <TrayRow
+          tray={state.tray}
+          touch={touch}
+          input={input}
+          armedSlot={trayGlyph.armedSlot}
+          bottom={aboveDock}
+          stageControls={
+            selfie ? (
+              <SelfieStageBar
+                spot={stageSpot}
+                stagedCount={state.tray.stagedCount}
+                target={target}
+                onSpot={setStageSpot}
+                onClear={bridge.clearStagedProps}
+              />
+            ) : undefined
+          }
+          addFiles={<TrayFilesPicker bridge={bridge} tray={state.tray} input={input} />}
+          onSummon={summonSlot}
+          onRemove={(slot) => bridge.removeTraySlot(slot)}
+        />
+      ) : null}
 
       <PostPanel input={input} target={target} bottom={aboveDock} hidden={isRecording || findOpen || trayOpen || lookShown} exporting={state.recordingState === 'exporting'} />
 
-      {lookShown && houseLook ? <LookPanel look={houseLook} input={input} target={target} bottom={aboveDock} onChange={(next) => bridge.setLook(next)} onHeight={bridge.setLookPanelHeight} /> : null}
+      {lookShown && houseLook ? <LookPanel look={houseLook} photo={state.lookPhoto} input={input} target={target} bottom={aboveDock} onChange={(next) => bridge.setLook(next)} onPhoto={bridge.pickLookPhoto} onPrevious={bridge.previousLook} onHeight={bridge.setLookPanelHeight} /> : null}
 
       {flat && findOpen ? (
         <FindSheet
@@ -318,7 +352,15 @@ export function CaptureOverlay({ bridge }: { bridge: CaptureUiBridge }) {
           bottom={aboveDock}
           raised={trayOpen}
           loading={state.tray.loading}
-          onPick={(url) => bridge.loadTrayUrls([url])}
+          selfie={selfie}
+          onPick={(url) => {
+            if (selfie) {
+              bridge.stagePropUrl(url, stageSpot);
+              setFindOpen(false);
+            } else {
+              bridge.loadTrayUrls([url]);
+            }
+          }}
         />
       ) : null}
 
@@ -331,15 +373,89 @@ export function CaptureOverlay({ bridge }: { bridge: CaptureUiBridge }) {
   );
 }
 
+const STAGE_SPOT_OPTIONS: ReadonlyArray<{ value: StageSpot; label: string }> = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'left', label: 'Left' },
+  { value: 'right', label: 'Right' },
+  { value: 'front', label: 'Front' }
+];
+
+function SelfieStageBar({
+  spot,
+  stagedCount,
+  target,
+  onSpot,
+  onClear
+}: {
+  spot: StageSpot;
+  stagedCount: number;
+  target: ViewTarget;
+  onSpot: (spot: StageSpot) => void;
+  onClear: () => void;
+}) {
+  return (
+    <Chip target={target} data-testid="selfie-stage-bar" role="group" aria-label="Stage spot" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 6px' }}>
+      {STAGE_SPOT_OPTIONS.map((option) => {
+        const active = spot === option.value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            data-testid={`stage-spot-${option.value}`}
+            aria-pressed={active}
+            onClick={() => onSpot(option.value)}
+            style={{
+              minHeight: 32,
+              paddingInline: 9,
+              borderRadius: tokens.chip.radius - 2,
+              border: `1px solid ${active ? 'var(--holoim-color-highlight)' : 'transparent'}`,
+              background: active ? 'rgb(var(--holoim-color-gold-rgb) / 18%)' : 'transparent',
+              color: active ? 'var(--holoim-color-highlight)' : 'var(--holoim-color-text-muted)',
+              font: 'inherit',
+              fontSize: 12.5,
+              cursor: 'pointer',
+              WebkitTapHighlightColor: 'transparent'
+            }}
+          >
+            {option.label}
+          </button>
+        );
+      })}
+      {stagedCount > 0 ? (
+        <button
+          type="button"
+          data-testid="clear-staged-props"
+          onClick={onClear}
+          style={{
+            minHeight: 32,
+            paddingInline: 9,
+            marginLeft: 2,
+            borderRadius: tokens.chip.radius - 2,
+            border: '1px solid rgb(var(--holoim-color-gold-rgb) / 40%)',
+            background: 'transparent',
+            color: 'var(--holoim-color-text)',
+            font: 'inherit',
+            fontSize: 12.5,
+            cursor: 'pointer',
+            WebkitTapHighlightColor: 'transparent'
+          }}
+        >
+          Clear ({stagedCount})
+        </button>
+      ) : null}
+    </Chip>
+  );
+}
+
 // Find on a flat screen: the object finder in a small sheet above the dock, so
 // it stays reachable during a take, when the Settings sheet is closed.
-function FindSheet({ input, target, bottom, raised, loading, onPick }: { input: HitInput; target: ViewTarget; bottom: string; raised: boolean; loading: boolean; onPick: (url: string) => void }) {
+function FindSheet({ input, target, bottom, raised, loading, selfie, onPick }: { input: HitInput; target: ViewTarget; bottom: string; raised: boolean; loading: boolean; selfie: boolean; onPick: (url: string) => void }) {
   const gap = glyphMetrics({ headset: false }).gapApx;
   return (
     <div style={{ position: 'absolute', left: 0, right: 0, bottom: raised ? `calc(${bottom} + 96px)` : bottom, display: 'flex', justifyContent: 'center', paddingInline: `max(env(safe-area-inset-left), ${PHONE_EDGES.side}px)`, pointerEvents: 'none' }}>
       <div style={{ pointerEvents: 'auto', width: 'min(100%, 28rem)', maxHeight: '60vh', overflowY: 'auto', borderRadius: tokens.chip.radius }}>
         <Chip target={target} role="dialog" aria-label="Find an object" data-testid="find-sheet" style={{ display: 'grid', gap, padding: gap * 1.5 }}>
-          <ObjectFinder disabled={loading} input={input} onPick={onPick} />
+          <ObjectFinder disabled={loading} input={input} quickPicks={selfie} stageOnPick={selfie} onPick={onPick} />
         </Chip>
       </div>
     </div>
@@ -409,22 +525,39 @@ function SettingsBody({ bridge, state, touch, input }: { bridge: CaptureUiBridge
       </SettingsSection>
 
       {desktop ? (
-        <SettingsSection title="Face camera">
-          <ChoiceGroup
-            label="Face camera"
-            value={faceCameraOn(state.faceCamera) ? 'on' : 'off'}
-            options={FACE_CAMERA_OPTIONS}
-            input={input}
-            onChange={(next) => {
-              if ((next === 'on') !== faceCameraOn(state.faceCamera)) bridge.toggleFaceCamera();
-            }}
-          />
-          {faceCameraProblem(state.faceCamera) ? (
-            <Type variant="captionUnderCard" as="p" data-testid="face-camera-status" style={{ margin: 0 }}>
-              {faceCameraProblem(state.faceCamera)}
-            </Type>
-          ) : null}
-        </SettingsSection>
+        <>
+          <SettingsSection title="Face camera">
+            <ChoiceGroup
+              label="Face camera"
+              value={faceCameraOn(state.faceCamera) ? 'on' : 'off'}
+              options={FACE_CAMERA_OPTIONS}
+              input={input}
+              onChange={(next) => {
+                if ((next === 'on') !== faceCameraOn(state.faceCamera)) bridge.toggleFaceCamera();
+              }}
+            />
+            {faceCameraProblem(state.faceCamera) ? (
+              <Type variant="captionUnderCard" as="p" data-testid="face-camera-status" style={{ margin: 0 }}>
+                {faceCameraProblem(state.faceCamera)}
+              </Type>
+            ) : null}
+          </SettingsSection>
+
+          <SettingsSection title="Camera tracking">
+            <ChoiceGroup
+              label="Camera tracking"
+              value={state.bodycam.enabled ? 'body' : 'face'}
+              options={CAMERA_TRACKING_OPTIONS}
+              input={input}
+              onChange={(next) => bridge.setBodycamEnabled(next === 'body')}
+            />
+            {state.bodycam.enabled && state.bodycam.status === 'unavailable' ? (
+              <Type variant="captionUnderCard" as="p" data-testid="bodycam-status" style={{ margin: 0 }}>
+                Hand tracking could not start; using face only.
+              </Type>
+            ) : null}
+          </SettingsSection>
+        </>
       ) : null}
 
       {state.place.enabled ? (
@@ -504,6 +637,11 @@ function PlacePicker({ bridge, place, disabled, input }: { bridge: CaptureUiBrid
 const FACE_CAMERA_OPTIONS = [
   { value: 'on', label: 'On' },
   { value: 'off', label: 'Off' }
+] as const;
+
+const CAMERA_TRACKING_OPTIONS = [
+  { value: 'body', label: 'Face + hands' },
+  { value: 'face', label: 'Face' }
 ] as const;
 
 // A file input under a glyph: the input is the control (one tab stop, named for assistive tech), the glyph its drawing, a hint its name.
