@@ -72,6 +72,8 @@ const GRIP_CLOSE = 0.2;
 /** How far a finger may rest into what it holds (skin presses a little), metres, and the finger's radius as the arm meter takes it. */
 const GRIP_REST = 0.002;
 const GRIP_OPEN = 0.25;
+/** How far a thumb joint may open (a negative curl) to rest on the surface of a big held object. */
+const THUMB_OPEN = -0.6;
 /** A put's object settles from where the hand let it go to upright on its place over this long. */
 const PUT_SETTLE = 0.2;
 /** Gestures (`beats.ts` GESTURES): degrees and metres at strength 1. */
@@ -1058,11 +1060,17 @@ function fitGrip(c: Cast, t: number, posed: Partial<Record<Side, HandPose>>): vo
         // The largest free curl below the cap, then its edge by a binary search.
         let free: number | undefined;
         let inside = cap;
-        for (let v = cap - 0.05; v >= -0.1 - 1e-9; v -= 0.05) {
-          if (at(v) <= GRIP_REST) { free = v; break; }
+        // A thumb may open wide on a big object (it lies along the crust); a finger only straightens.
+        const open = finger === 'thumb' ? THUMB_OPEN : -0.1;
+        // When no curl is free, the joint stays at the least deep one it tried.
+        let least = { v: cap, depth: Infinity };
+        for (let v = cap - 0.05; v >= open - 1e-9; v -= 0.05) {
+          const depth = at(v);
+          if (depth <= GRIP_REST) { free = v; break; }
+          if (depth < least.depth) least = { v, depth };
           inside = v;
         }
-        if (free === undefined) { ks[i] = Math.max(-0.1, Math.min(cap, 0)); touched = true; continue; }
+        if (free === undefined) { ks[i] = least.v; touched = true; continue; }
         let edge: number = free;
         for (let n = 0; n < 8; n++) {
           const mid: number = (edge + inside) / 2;
@@ -1143,7 +1151,23 @@ function hangAbout(q: THREE.Quaternion, axisLocal: THREE.Vector3): THREE.Quatern
   return new THREE.Quaternion().setFromAxisAngle(axis, angle).multiply(q);
 }
 
-/** Where a held object is for a hand pose: rigid in the fist, except that it hangs about its grip's axis. */
+const insideGrip = new WeakMap<Prop, boolean>();
+
+/** Whether a prop's grip centre is inside its own body (not in a handle's hole). */
+function gripInside(prop: Prop): boolean {
+  let inside = insideGrip.get(prop);
+  if (inside === undefined) {
+    const at = new THREE.Matrix4().compose(prop.position, prop.quaternion, new THREE.Vector3(1, 1, 1));
+    const p = prop.grip!.center.clone().applyMatrix4(at);
+    // A grip named by a part is that handle's own centre: only the other parts are the body.
+    const handle = typeof prop.spec.grip === 'string' ? prop.spec.grip : undefined;
+    inside = propParts(prop).some((part) => part.name !== handle && partDepth(prop, part, p, 0) > 0);
+    insideGrip.set(prop, inside);
+  }
+  return inside;
+}
+
+/** Where a held object is for a hand pose: rigid in the fist, except that it hangs about its grip's axis (unless the grip is inside it). */
 function poseInHand(prop: Prop, handPosition: THREE.Vector3, handQuaternion: THREE.Quaternion, offset: THREE.Matrix4): { position: THREE.Vector3; quaternion: THREE.Quaternion } {
   const m = new THREE.Matrix4().compose(handPosition, handQuaternion, new THREE.Vector3(1, 1, 1)).multiply(offset);
   const rigidP = new THREE.Vector3();
@@ -1151,7 +1175,9 @@ function poseInHand(prop: Prop, handPosition: THREE.Vector3, handQuaternion: THR
   m.decompose(rigidP, rigidQ, new THREE.Vector3());
   const grip = prop.grip!;
   const pivot = grip.center.clone().applyQuaternion(rigidQ).add(rigidP);
-  const quaternion = hangAbout(rigidQ, grip.axis);
+  // A grip inside the object (a loaf, a stone held by its body) has nothing to hang from: the object
+  // turns about it into the palm and the thumb, so it stays rigid in the hand.
+  const quaternion = gripInside(prop) ? rigidQ : hangAbout(rigidQ, grip.axis);
   return { position: pivot.sub(grip.center.clone().applyQuaternion(quaternion)), quaternion };
 }
 
