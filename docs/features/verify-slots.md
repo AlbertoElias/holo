@@ -1,6 +1,6 @@
 # Feature brief: verify:pr runs side by side (port lease and check slots)
 
-**Lead:** Claude (session `infra/verify-slots`)
+**Lead:** Claude (branch `infra/port-leases`; first built on `infra/verify-slots`)
 **Status:** Reviewed (design review 2026-11-24); in implementation
 **Layer:** None. Developer tooling; no product behavior changes.
 
@@ -30,8 +30,12 @@ is in use, and the waiting run prints who holds the slots.
 
 **Excluded:**
 
-- A hosted-runner gate on branches (not approved by the owner).
-- Changes to the lint or typecheck tools (not approved by the owner).
+- A hosted-runner gate on branches. It is on `main` now as
+  `pnpm run verify:hosted` (brief `archive/hosted-branch-gate.md`); this
+  feature does not change it.
+- Changes to the lint or typecheck tools. Oxlint and the native `tsc` are on
+  `main` now (brief `archive/oxlint-tsgo.md`); this feature does not change
+  them.
 - New concurrency inside a suite (more Playwright workers, more shards).
 
 ## Undo
@@ -202,6 +206,68 @@ What this shows:
 - Slots: 2 by default. More than two heavy steps would slow each one more,
   with no gain in throughput.
 
+## Failed acceptance attempts (2026-11-24 and 2026-11-26)
+
+Two earlier acceptance attempts did not finish. Neither failure came from the
+slot or port code. The Mac slept, and once it also lost its network. Source:
+`pmset -g log` (its history starts 2026-11-24 13:19 EST), the logs and the
+`test-results` of both worktrees (copied to `output/evidence/` of this
+worktree, which git ignores). Times are EST.
+
+**Attempt 1 (2026-11-24).** A script ran each round under the old one-holder
+lock of the main checkout, with `VERIFY_PR_LOCK_PORT=39600`.
+
+| Run | Start | Wall time | Result |
+|---|---|---|---|
+| A alone | 09:29:45 | 10294 s | exit 1 |
+| Round 1, A and B | 16:20:04 | 8730 s each | exit 1, both |
+| Round 2, A and B | 18:45:35 | 6412 s and 7482 s | exit 1, both |
+| Round 3, A and B | 20:50:17 | 8135 s each | exit 1, both |
+
+- From 13:19 onward the Mac was asleep on battery. It woke only for DarkWake
+  maintenance periods of a few seconds. Each round started and stopped at a
+  DarkWake: 16:20:01, 18:45:33, 20:32:27, 20:50:15 and 23:05:51.
+- So the runs made progress only during these short wakes. Each wake moved
+  the clock forward by many minutes, so the test timeouts expired together
+  (for example `apps/viewer-api/test/agent-token.test.ts`, which uses its own
+  temporary directory and database). This is why A and B stopped in the same
+  second.
+- The load averages of 22 to 46 that were recorded then are samples from
+  these wakes. They are not the cause.
+- The run alone (09:29 to 12:21) is before the start of the `pmset` history.
+  Its cause is not proven.
+
+**Attempt 2 (2026-11-26).**
+
+- Round 1 got the old lock at about 11:06. The Mac was in Clamshell Sleep (lid
+  closed, on battery at 89 %) from 11:20:34 to 16:29:56. These five hours are
+  the "lock held for six hours" that other sessions saw.
+- After the wake, both runs started `knowledge` at 16:54:22 and then
+  `pipeline`. At 16:57:44 and 16:58:25, both runs failed the same test,
+  `apps/viewer-web/e2e/camera-take.pipeline.spec.ts`. The page fixture
+  (`e2e/bootstrap.ts`) failed on two console errors:
+  `Failed to load resource: net::ERR_INTERNET_DISCONNECTED`. Chrome gives
+  this error when the operating system reports no network. The suite has
+  `retries: 0`.
+- The pipeline pages load files from outside hosts (webxr-input-profiles on
+  jsdelivr, api.dicebear.com, the Draco decoder on gstatic, drei-assets on
+  raw.githack, `@iwer/sem` on unpkg). The tests do not route these requests,
+  so the suite needs the internet. The Mac was on battery 27 minutes after a
+  wake. This is not a port collision: each run had its own block.
+- At 17:52 the battery was at 1 % and the Mac went into Low Power Sleep. Round
+  2 then stopped until the restart on 2026-11-27.
+
+**What follows for the acceptance runs.**
+
+- The slot and port code had no part in these failures, so no code fix in
+  this feature's scope follows from them.
+- Two defects outside this scope stay open: the pipeline suite needs the
+  internet (B-116), and `verify:pr` does not see that the machine slept during
+  a step (a known limit below).
+- Each acceptance run below starts on AC power, under `caffeinate -dims`, with
+  `uptime` read before it. Its record includes the `pmset -g log` lines for
+  its time span, to show that no sleep occurred.
+
 ## Acceptance criteria
 
 - [ ] Two full `verify:pr --no-cache` runs from two worktrees, started
@@ -250,7 +316,7 @@ What this shows:
 
 | Role | Owner | Files or modules |
 |---|---|---|
-| Lead and implementer | Claude (`infra/verify-slots`) | `scripts/verify-lock.ts`, `scripts/verify-pr.ts`, `scripts/ci-emulate.sh`, `AGENTS.md`, `AGENT_CONTRACT.md`, this brief |
+| Lead and implementer | Claude (`infra/port-leases`) | `scripts/verify-lock.ts`, `scripts/verify-pr.ts`, `scripts/ci-emulate.sh`, `AGENTS.md`, `AGENT_CONTRACT.md`, this brief |
 | Design reviewer | `design-reviewer` subagent (Opus) | Read-only review of this brief |
 | Independent verifier | `verifier` subagent (Opus) and a code review of the diff | Read-only verification |
 
@@ -277,6 +343,11 @@ What this shows:
   can run at the same time. This ends when every worktree has the new `main`.
 - `release()` waits for open connections to the slot port to end; a reader
   that never closes its connection delays the release.
+- `verify:pr` does not see a system sleep. When the Mac sleeps during a step,
+  the step's timeouts expire at the wake, and the run fails with test
+  timeouts that look like load. Read `pmset -g log` before you blame load.
+- The pipeline suite needs the internet (B-116). Without a network it fails
+  with `net::ERR_INTERNET_DISCONNECTED`, alone or beside another run.
 
 ## Physical-device limits
 
