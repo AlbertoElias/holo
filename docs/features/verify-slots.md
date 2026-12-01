@@ -338,6 +338,14 @@ lock of the main checkout, with `VERIFY_PR_LOCK_PORT=39600`.
   slots and both blocks held, runs wait until the servers are stopped by hand.
 - `claimWorktree` has a short window: two runs started in the same
   millisecond in one worktree, with a stale PID file, can both start.
+- A PID file left by a run killed with `kill -9` can name a PID that a
+  `verify:pr` in another worktree now uses. A new run in the first worktree
+  then exits with "another verify:pr run is in progress"; remove
+  `output/verify-pr.pid` by hand (code review, 2026-12-01).
+- Old-code and new-code waiters use different queue directories, so between
+  them the arrival order is not kept: a later new-code run can take slot 0
+  before an earlier old-code waiter. This ends when every worktree has the new
+  `main` (code review, 2026-12-01).
 - While worktrees still run the old code, an old-code `ci-emulate.sh` takes
   only port 39417 and a new-code one takes 39416 and a slot, so one of each
   can run at the same time. This ends when every worktree has the new `main`.

@@ -305,6 +305,7 @@ export interface AcquireOptions {
 export async function acquireLock(options: AcquireOptions = {}): Promise<HeldLock> {
   const port = options.port ?? lockPort();
   const slots = options.slots ?? slotCount();
+  if (port + slots - 1 > 65535) throw new Error(`VERIFY_PR_LOCK_PORT ${port} leaves no room for ${slots} slots (the last slot's port is above 65535)`);
   const pollMs = options.pollMs ?? 5000;
   const log = options.log ?? ((line: string) => console.log(line));
   const label = options.label ?? "verify-pr";

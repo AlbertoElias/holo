@@ -216,7 +216,11 @@ function claimWorktree(): void {
     try {
       writeFileSync(file, `${process.pid}\n`, { flag: "wx" });
       process.once("exit", () => {
-        if (readFileSync(file, "utf8").trim() === String(process.pid)) rmSync(file, { force: true });
+        try {
+          if (readFileSync(file, "utf8").trim() === String(process.pid)) rmSync(file, { force: true });
+        } catch {
+          // Removed with output/ during the run: nothing to release.
+        }
       });
       return;
     } catch (error) {
@@ -298,6 +302,12 @@ async function main(): Promise<void> {
   const args = new Set(process.argv.slice(2).filter((arg) => arg !== "--"));
   const full = args.has("--full");
   const exitFile = path.resolve("output", "verify-pr.exit");
+  const dryRun = args.has("--dry-run");
+  // Before the fetch: a watcher of the exit file must not read the last run's status as this run's.
+  if (!dryRun) {
+    claimWorktree();
+    rmSync(exitFile, { force: true });
+  }
 
   const { areas, note } = resolveAreas(full, !args.has("--no-fetch"));
   const noAreaInfo = Object.keys(areas).length === 0;
@@ -313,7 +323,7 @@ async function main(): Promise<void> {
   if ("off" in opened) console.log(`[verify-pr] result cache off: ${opened.off}`);
   else if (!readCache) console.log("[verify-pr] result cache: not read in this run; passes are stored");
 
-  if (args.has("--dry-run")) {
+  if (dryRun) {
     for (const step of steps) {
       const decision = decide(state, step);
       if (decision.action === "skip") console.log(`[verify-pr] = ${step.label}: ${decision.note}; would skip`);
@@ -321,8 +331,6 @@ async function main(): Promise<void> {
     }
     return;
   }
-  claimWorktree();
-  rmSync(exitFile, { force: true });
 
   // The slot is taken before the first step that needs it, not at the start.
   const noLock = process.env.VERIFY_PR_NO_LOCK === "1";
