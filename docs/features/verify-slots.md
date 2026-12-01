@@ -273,14 +273,29 @@ lock of the main checkout, with `VERIFY_PR_LOCK_PORT=39600`.
 - [ ] Two full `verify:pr --no-cache` runs from two worktrees, started
       together, both pass, three times in sequence. The wall time of each is
       in this brief beside the wall time of one run alone.
-- [ ] A run prints its slot and its ports. A waiting run prints who holds
-      each slot.
-- [ ] A run whose holder is killed with `kill -9` gives its slot to the next
-      waiter, in arrival order, and its steps stop.
-- [ ] A step that takes every slot waits only for the steps in progress, and
-      a run that came after it does not pass it.
-- [ ] `scripts/ci-emulate.sh` takes a slot, and a second emulation waits for
-      the first.
+- [x] A run prints its slot and its ports. A waiting run prints who holds
+      each slot. (2026-12-01: a real `verify:pr` in a second worktree, both
+      slots held by test holders, printed "waiting for a check slot (2 of 2
+      in use by others)" and one line for each holder with its PID, branch
+      and worktree; then "holding slot 2 of 2 … after 4s of waiting" and
+      "ports 44100-44199: E2E_BASE_URL=… DEV_PORT=…".)
+- [x] A run whose holder is killed with `kill -9` gives its slot to the next
+      waiter, in arrival order, and its steps stop. (2026-12-01: H1 and H2
+      held both slots, C and then D waited; `kill -9` H1 gave its slot to C
+      in under 0.1 s while D kept waiting, and `kill -9` H2 gave its slot to
+      D. A real `verify:pr` killed with `kill -9` during its `unit` step left
+      0 processes in its step groups 5 s later, and its slot went to the next
+      holder at once.)
+- [x] A step that takes every slot waits only for the steps in progress, and
+      a run that came after it does not pass it. (2026-12-01: X held one
+      slot; W asked for every slot and took the free one; L came later and
+      waited although no step used that slot; W got every slot when X's step
+      ended, and L got a slot when W released.)
+- [x] `scripts/ci-emulate.sh` takes a slot, and a second emulation waits for
+      the first. (2026-12-01: two real emulations from two worktrees. A held
+      the emulation lock and slot 2; B printed "waiting for the Docker
+      emulation lock" with A's PID, branch and worktree, and took the lock
+      and a slot 130 s later, when A ended.)
 - [ ] `pnpm run doctor` and `pnpm run verify:pr` pass. The lines about the
       lock and the ports in `AGENTS.md` and `AGENT_CONTRACT.md` agree with
       the code.
@@ -325,9 +340,10 @@ lock of the main checkout, with `VERIFY_PR_LOCK_PORT=39600`.
 | Acceptance criterion | Workflow or command | Inspectable artifact/result |
 |---|---|---|
 | Two parallel runs pass, three times | Two `verify:pr --no-cache` from two worktrees, started together | Logs and wall times (pending) |
-| Slot and ports printed; waiters print holders | Three runs with `VERIFY_PR_SLOTS=2` | Log lines (pending) |
-| `kill -9` hands the slot on | Scratch check with three holders | Transcript (pending) |
-| ci-emulate takes a slot | `scripts/ci-emulate.sh` beside a run | Log lines (pending) |
+| Slot and ports printed; waiters print holders | `output/slots/accept-kill.sh`: two test holders, then a real `verify:pr` in the second worktree (test lock port 39850, port base 44000) | `output/slots/kill-run.log`, `accept-kill.log` |
+| `kill -9` hands the slot on; steps stop | `output/slots/accept-locks.sh` (holder processes started with `node --import tsx`, so the killed PID is the holder) and `accept-kill.sh` | `output/slots/accept-locks.log`, `accept-kill.log` |
+| Every-slot step order | `output/slots/accept-locks.sh`, second part | `output/slots/accept-locks.log` |
+| ci-emulate takes a slot; a second one waits | `output/slots/accept-emulate.sh`: `scripts/ci-emulate.sh true` from two worktrees (test lock port 39870) | `output/slots/emulate-a.log`, `emulate-b.log` |
 
 ## Known limits
 
