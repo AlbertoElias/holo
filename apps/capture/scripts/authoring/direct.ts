@@ -16,6 +16,7 @@
  * than 1 cm or 5° off, a put more than 1 cm off or 3° from upright, or an aim
  * more than 10° off its target.
  */
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,7 +30,7 @@ import { actingReport, diffTakes, summarize } from './acting-report.ts';
 import { loadAvatar, type LoadedAvatar } from './lib/avatar.ts';
 import { houseFinish, parseSheetText, validateSheet, type BeatSheet } from './lib/beats.ts';
 import { defaultLook, dressedFile, HOUSE_BASE } from './lib/house-look.ts';
-import { solveTake, type ObjectReport, type SolvedTake } from './lib/direct.ts';
+import { solveTake, type ObjectReport, type SolveOptions, type SolvedTake } from './lib/direct.ts';
 import { describeAttend, describeLife } from './lib/life.ts';
 import { loadSources, type LoadedSource } from './lib/props.ts';
 import { parseGlb } from './lib/gltf-read.ts';
@@ -37,6 +38,7 @@ import { addCaptions, takeCaptions } from './lib/captions.ts';
 import { addAudio, padAndEncode, prepareEffects, prepareLine, probeSeconds, type AudioSource, type Effect, type Line } from './lib/sound.ts';
 import { solveWorld } from './lib/world.ts';
 import { writeTake } from './lib/write-glb.ts';
+import { phaseLine, phaseMark, startPhases, type Phase } from './lib/phases.ts';
 
 const OUTPUT = fileURLToPath(new URL('../../output/authoring/', import.meta.url));
 
@@ -54,19 +56,38 @@ export async function resolveAvatar(spec: string, sheetFile: string, look?: Look
   return resolve(dirname(sheetFile), spec);
 }
 
-export async function loadSheet(sheetFile: string, avatarOverride?: string): Promise<{ sheet: BeatSheet; avatars: Map<string, LoadedAvatar>; sources: Map<string, LoadedSource> }> {
+/**
+ * Loaded avatars that a long-running process (pose-look.ts --watch) keeps between builds, so that
+ * each avatar's eye view is measured one time. The key is the performer, the avatar file and a hash
+ * of its bytes (a dressed avatar is written again in each build), so a changed file or look loads again.
+ * Each build puts the avatar back at bind pose.
+ */
+export type AvatarCache = Map<string, LoadedAvatar>;
+
+async function loadCached(performer: string, file: string, cache?: AvatarCache): Promise<LoadedAvatar> {
+  if (!cache) return loadAvatar(file);
+  const key = `${performer}\0${file}\0${createHash('sha256').update(await readFile(file)).digest('hex')}`;
+  const known = cache.get(key);
+  if (known) return known;
+  for (const k of cache.keys()) if (k.startsWith(`${performer}\0`)) cache.delete(k);
+  const loaded = await loadAvatar(file);
+  cache.set(key, loaded);
+  return loaded;
+}
+
+export async function loadSheet(sheetFile: string, avatarOverride?: string, cache?: AvatarCache): Promise<{ sheet: BeatSheet; avatars: Map<string, LoadedAvatar>; sources: Map<string, LoadedSource> }> {
   const parsed = parseSheetText(await readFile(sheetFile, 'utf8'), basename(sheetFile));
   // An override dresses every performer in it alone, so the take records what they wear.
   const sheet: BeatSheet = avatarOverride ? { ...parsed, performers: parsed.performers.map(({ look: _look, ...p }) => ({ ...p, avatar: avatarOverride })) } : parsed;
   const problems = validateSheet(sheet);
   if (problems.length) throw new Error(`${basename(sheetFile)}:\n  ${problems.join('\n  ')}`);
   const avatars = new Map<string, LoadedAvatar>();
-  for (const p of sheet.performers) avatars.set(p.id, await loadAvatar(await resolveAvatar(p.avatar, avatarOverride ? join(process.cwd(), 'x') : sheetFile, p.look)));
+  for (const p of sheet.performers) avatars.set(p.id, await loadCached(p.id, await resolveAvatar(p.avatar, avatarOverride ? join(process.cwd(), 'x') : sheetFile, p.look), cache));
   // A house performer also loads its collision avatar: the same look without the jumper's cuff, which the solver
   // keeps the arms out of while the take shows the cuff (B-101).
   for (const p of sheet.performers) {
     const finish = houseFinish(p.avatar);
-    if (finish) (avatars.get(p.id) as LoadedAvatar & { collide?: LoadedAvatar }).collide = await loadAvatar(await dressedFile(p.look ? parseLook(p.look) : await defaultLook(), finish, 'collide'));
+    if (finish) (avatars.get(p.id) as LoadedAvatar & { collide?: LoadedAvatar }).collide = await loadCached(`${p.id}#collide`, await dressedFile(p.look ? parseLook(p.look) : await defaultLook(), finish, 'collide'), cache);
   }
   const sources = await loadSources(sheet.objects ?? {}, sheetFile, join(OUTPUT, 'objects'));
   return { sheet, avatars, sources };
@@ -107,11 +128,14 @@ export interface BuildResult {
   readonly audio: readonly { name: string; onset: number; seconds: number; padded: number; bytes: number; file: string }[];
   /** The `HOLOIM_captions` the take carries, or null when nothing is said. */
   readonly captions: CaptionsExtension | null;
+  /** Wall-clock seconds of each phase: setup, each solve pass, world and sound, export. */
+  readonly phases: readonly Phase[];
 }
 
-export async function build(sheetFile: string, out?: string, style?: BeatSheet['style'], avatarOverride?: string): Promise<BuildResult> {
+export async function build(sheetFile: string, out?: string, style?: BeatSheet['style'], avatarOverride?: string, solve: SolveOptions = {}, cache?: AvatarCache): Promise<BuildResult> {
   const started = performance.now();
-  const loaded = await loadSheet(sheetFile, avatarOverride);
+  const phases = startPhases();
+  const loaded = await loadSheet(sheetFile, avatarOverride, cache);
   const sheet: BeatSheet = style ? { ...loaded.sheet, style } : loaded.sheet;
   const { avatars, sources } = loaded;
   const soundCache = join(OUTPUT, 'sound');
@@ -119,9 +143,13 @@ export async function build(sheetFile: string, out?: string, style?: BeatSheet['
   for (const b of sheet.beats) if (b.say) lines.push(await prepareLine(b, sheetFile, soundCache));
   const speech = new Map<string, { at: number; lips: Line['lips'] }[]>();
   for (const l of lines) speech.set(l.performer, [...(speech.get(l.performer) ?? []), { at: l.at, lips: l.lips }]);
-  const take = solveTake(sheet, avatars, sources, speech);
+  phaseMark('setup', started);
+  const take = solveTake(sheet, avatars, sources, speech, solve);
+  let since = performance.now();
   const world = solveWorld(sheet, take);
   const effects = await prepareEffects(take, sheetFile, soundCache);
+  phaseMark('world and sound', since);
+  since = performance.now();
   const written = await writeTake(take, {
     author: 'HoloIM direction',
     title: sheet.title,
@@ -165,7 +193,8 @@ export async function build(sheetFile: string, out?: string, style?: BeatSheet['
   // The sheet as solved (with any --style override), beside the take.
   await writeFile(`${file.replace(/\.glb$/, '')}.beats.json`, `${JSON.stringify(sheet, null, 2)}\n`);
   if (take.props.length) await writeFile(`${file.replace(/\.glb$/, '')}.objects.json`, `${JSON.stringify(take.objects, null, 2)}\n`);
-  return { out: file, take, world: world.lines, channels: written.channels, seconds: (performance.now() - started) / 1000, bytes: glb.byteLength, lines, effects, audio, captions };
+  phaseMark('export', since);
+  return { out: file, take, world: world.lines, channels: written.channels, seconds: (performance.now() - started) / 1000, bytes: glb.byteLength, lines, effects, audio, captions, phases };
 }
 
 async function main(): Promise<void> {
@@ -184,6 +213,7 @@ async function main(): Promise<void> {
     process.exit(2);
   }
   const r = await build(sheetFile, out, style, avatar);
+  console.log(`  phases: ${phaseLine(r.phases)}`);
   console.log(`${basename(r.out)}: ${r.take.tracks.length} performer(s), ${r.take.times.length} frames at ${r.take.fps} fps, ${r.channels} channels, ${(r.bytes / 1e6).toFixed(1)} MB, built in ${r.seconds.toFixed(1)} s`);
   for (const a of r.audio) console.log(`  ${a.name}: ${a.seconds.toFixed(2)} s from ${a.onset.toFixed(2)} s, padded to ${a.padded.toFixed(3)} s, ${(a.bytes / 1e3).toFixed(0)} KB`);
   for (const t of r.captions?.tracks ?? []) for (const c of t.cues) console.log(`  caption ${t.language} ${c.from.toFixed(2)}-${c.to.toFixed(2)} s (${c.speaker}): ${c.text}`);
