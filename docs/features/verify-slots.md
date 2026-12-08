@@ -281,6 +281,21 @@ not its cause. B-070 is fixed on `main` (merge `36651cb41dc1`), and this branch
 has that merge; the acceptance runs below start after it. Logs:
 `output/accept/alone/`, `output/accept/debug/place-capture.log`.
 
+**Fourth attempt (2026-12-07 and 2026-12-08, after the B-070 merge).**
+
+- Run alone, from 23:34: PASSED in 2161 s (all 13 steps; pipeline 734 s,
+  xr-viewer 521 s, solver-regression 342 s). AC power, lid open, load 5 at the
+  start. The kernel's last sleep and wake times (`kern.sleeptime`,
+  `kern.waketime`) did not change during the run, so the Mac did not sleep.
+  The `pmset -g log` of that day holds only power assertions, so the round
+  script now also compares the kernel times. The time limit of each paired
+  round is 3 x 2161 = 6483 s.
+- Paired round 1, from 00:11:40: not a result. The lid closed at 00:13:26
+  (`Clamshell Sleep` on AC), then the power source became battery. The
+  watcher stopped both runs at 00:14:40, after their first six steps passed.
+  The Mac slept until 00:43.
+- Logs: `output/accept/fixed/alone2/`, `output/accept/fixed/r1/`.
+
 ## Acceptance criteria
 
 - [ ] Two full `verify:pr --no-cache` runs from two worktrees, started
