@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
 import struct
 import json
@@ -1622,8 +1623,24 @@ def convert_glb_to_usdz(input_path, output_path, seed=None):
     # well inside its budget can take many minutes of wall time. It stays
     # under the API's process deadline, and the ffmpeg finally block kills
     # its process group if either limit interrupts it.
+    #
+    # A SIGPROF is only a prompt to look at the CPU time (B-070). macOS sends
+    # false ones to a process with more than one thread when it arms or
+    # clears ITIMER_PROF, also after the clear returns. So the handler fails
+    # the conversion only when the process's own CPU time since the arm
+    # (all its threads, not its children, as ITIMER_PROF counts) has reached
+    # the budget; otherwise it sets the timer again for what is left.
+    armed = True
+    cpu_at_arm = _own_cpu_seconds()
+
     def over_budget(_number, _frame):
-        raise ConversionBudgetError(f"Quick Look conversion used more than its {CPU_BUDGET_SECONDS}-second CPU budget")
+        if not armed:
+            return
+        spent = _own_cpu_seconds() - cpu_at_arm
+        if spent >= CPU_BUDGET_SECONDS:
+            raise ConversionBudgetError(f"Quick Look conversion used more than its {CPU_BUDGET_SECONDS}-second CPU budget")
+        # Never 0: setitimer(…, 0) would clear the budget.
+        signal.setitimer(signal.ITIMER_PROF, max(CPU_BUDGET_SECONDS - spent, 0.01))
 
     def deadline(_number, _frame):
         raise TimeoutError(f"Quick Look conversion exceeded {WALL_LIMIT_SECONDS} seconds")
@@ -1637,17 +1654,37 @@ def convert_glb_to_usdz(input_path, output_path, seed=None):
         # its own is seeded by its name, as the stored GLB's name.
         _convert_glb_to_usdz(input_path, output_path, seed if seed is not None else Path(input_path).stem)
     finally:
+        armed = False
         signal.alarm(0)
         signal.setitimer(signal.ITIMER_PROF, 0)
         signal.signal(signal.SIGALRM, previous_deadline)
-        signal.signal(signal.SIGPROF, previous_budget)
+        # A false SIGPROF can still arrive, and its default action ends the
+        # process. So keep over_budget, which does nothing from here on,
+        # unless the caller had its own handler. (SIG_IGN would make Python
+        # print "Signal 27 ignored due to race condition" for a signal that
+        # it caught before the change.)
+        if previous_budget != signal.SIG_DFL:
+            signal.signal(signal.SIGPROF, previous_budget)
+
+
+def _own_cpu_seconds():
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    return usage.ru_utime + usage.ru_stime
 
 
 if __name__ == "__main__":
     if len(sys.argv) not in (3, 5) or len(sys.argv) == 5 and sys.argv[3] != "--seed":
         sys.exit(f"Usage: {sys.argv[0]} <input.glb> <output.usdz> [--seed <hologram id>]")
+    code = 0
     try:
         convert_glb_to_usdz(sys.argv[1], sys.argv[2], sys.argv[4] if len(sys.argv) == 5 else None)
     except Exception as error:
         print(f"Quick Look conversion failed: {error}", file=sys.stderr)
-        sys.exit(1)
+        code = 1
+    # Exit without interpreter finalization (B-070). Finalization sets
+    # SIGPROF back to its default action, which ends the process, before it
+    # unloads numpy and USD, so a late false SIGPROF from macOS would make a
+    # finished conversion die by signal. The output is closed at this point.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)

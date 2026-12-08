@@ -181,26 +181,6 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
 - **Expected:** the failed post releases the grant before the retry, every run.
 - **Reproduction:** not reproduced in isolation (3 of 3 pass with `npx vitest run test/post-grant.test.ts`); seen once in the full `test:unit:all` under machine load. Try `CI_EMULATE_LOAD=2 scripts/ci-emulate.sh` with `--repeat-each`.
 
-### B-070 — Quick Look check: CPU budget fires after a successful conversion
-
-- **Area:** apps/viewer-api/tools (`glb_to_usdz.py` budget timer, `check_usdz_tools.sh`)
-- **Severity:** P2 (the check is the gate before USDZ-tool changes deploy; a false failure blocks a sound change)
-- **Observed:** 2026-11-18, twice on macOS. Both on the watering take, case `animated-ancestor-and-face`: the slice 1f verifier's run, and a slice 1g run.
-- **Evidence:**
-  - The conversion log prints "Successfully converted …", then "Quick Look conversion used more than its 100-second CPU budget".
-  - The whole four-case check, inspections included, used 94.6 s of user CPU (`time -p`), so no single conversion can have spent 100 s of its own.
-  - Converting the same case file alone takes 3.6 s of CPU.
-  - Other runs of the same file pass all four cases.
-- **Expected:** the CPU budget (`ITIMER_PROF`) fires only when the conversion itself spends 100 s of CPU.
-- **Reproduction:** `bash apps/viewer-api/tools/check_usdz_tools.sh <watering.glb> <out>` on a loaded Mac. It is intermittent (about 1 run in 3 so far). The case with audio is the one that fails, so the ffmpeg child or its teardown is a suspect.
-- **Seen again:** 2026-11-26, in 2 of 4 `verify:pr` runs on `bug/face-avatar-faults` (macOS, loaded, on battery).
-  - In the pipeline step: `e2e/capture-to-viewer.pipeline.spec.ts:20` got `usdzStatus` "failed" from the API.
-  - In `usdz-tools`: case `silent-animated-ancestor-and-face`, which has no audio. Its conversion log has
-    "Successfully converted …", then the budget message.
-  - By hand: 1 of 4 conversions of the pipeline spec's take failed with the budget message after about 5 s of CPU
-    (`time`: 4.88 s user). A take with the earlier avatar failed the same way, so the take is not the cause.
-  - So the fault is not only in the audio case, and the ffmpeg child is not the only suspect.
-
 ### B-085 — Deep zoom: the camera mode is "follow", not "free", when the wheel stops (hosted 3 times; reproduces in CI emulation)
 
 - **Area:** apps/viewer-web (`e2e/deep-zoom.spec.ts`, portal wheel gesture)
