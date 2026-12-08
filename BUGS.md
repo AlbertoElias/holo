@@ -192,7 +192,12 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
   - Converting the same case file alone takes 3.6 s of CPU.
   - Other runs of the same file pass all four cases.
 - **Expected:** the CPU budget (`ITIMER_PROF`) fires only when the conversion itself spends 100 s of CPU.
-- **Reproduction:** `bash apps/viewer-api/tools/check_usdz_tools.sh <watering.glb> <out>` on a loaded Mac. It is intermittent (about 1 run in 3 so far). The case with audio is the one that fails, so the ffmpeg child or its teardown is a suspect.
+- **Reproduction:** on any Mac, loaded or not (the 2026-12-07 run below had only `verify:pr` on the machine).
+  - Through the product: `bash apps/viewer-api/tools/check_usdz_tools.sh <take.glb> <out>`, or the pipeline specs
+    that convert a take. It is intermittent and its rate changes with the machine's state: about 1 run in 3 or 4 on
+    2026-11-18 and 2026-11-26, and 0 in 70 conversions of the walk take on 2026-12-07 at 22:20 (load 13 to 119).
+  - Directly, in seconds: a Python process with 8 threads busy on CPU arms `ITIMER_PROF` for 100 s, spends 1 ms
+    and clears it, 20,000 times (the probe `race.py` in the cause below).
 - **Seen again:** 2026-11-26, in 2 of 4 `verify:pr` runs on `bug/face-avatar-faults` (macOS, loaded, on battery).
   - In the pipeline step: `e2e/capture-to-viewer.pipeline.spec.ts:20` got `usdzStatus` "failed" from the API.
   - In `usdz-tools`: case `silent-animated-ancestor-and-face`, which has no audio. Its conversion log has
@@ -200,6 +205,35 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
   - By hand: 1 of 4 conversions of the pipeline spec's take failed with the budget message after about 5 s of CPU
     (`time`: 4.88 s user). A take with the earlier avatar failed the same way, so the take is not the cause.
   - So the fault is not only in the audio case, and the ffmpeg child is not the only suspect.
+- **Seen again:** 2026-12-07, on `infra/port-leases` (macOS, AC power, load 6 at the start, no other `verify:pr`).
+  - A full `verify:pr --no-cache` run alone failed after 981 s in the pipeline step:
+    `e2e/place-capture.pipeline.spec.ts:617` got `usdzStatus` "failed".
+  - The spec file alone with `--repeat-each=3` failed the same test 1 time in 3.
+  - The API log of that failure has "Hologram processed" and "USDZ conversion failed" 6.4 s apart. Its stdout has
+    "Successfully converted …"; its stderr has the budget message. So that conversion spent far less than 100 s of CPU.
+- **Cause (measured 2026-12-07, macOS 27.2.1, Darwin 27.2.0, M1 Max):** the macOS kernel sends false `SIGPROF`
+  signals to a process with more than one thread. They come when the process arms or clears `ITIMER_PROF`, and one can
+  come after `setitimer(ITIMER_PROF, 0)` returns. The converter's `SIGPROF` handler raises the budget error for each
+  `SIGPROF` and does not look at the CPU time that the process spent. The converter has 13 OS threads (the USD thread
+  pool) when it clears its timer after "Successfully converted", so the false signal comes in the `finally` block.
+  - Probe scripts and results are in the ignored `output/b070/` of the fix branch. Each line below is one run.
+  - `race.py 20000 8`: 8 worker threads busy on CPU (`hashlib`, without the GIL). The main thread arms `ITIMER_PROF`
+    for 100 s, spends 1 ms and clears it. Result: 16 false `SIGPROF` in 20,000 cycles. The most CPU that the process
+    spent from an arm to a false signal was 0.042 s.
+  - The same with 1 ms after each clear: 7 false signals in 15,000 cycles, 3 of them in the 1 ms after the clear.
+  - Controls on the Mac: 0 worker threads, 0 in 20,000 cycles; 8 workers and no timer armed, 0 in 20,000.
+  - After the clear returns: the same run with the default `SIGPROF` action set in the 1 ms after each clear. The
+    process was killed by `SIGPROF` (exit 155). So a false signal can arrive after the timer is clear and the default
+    action is back. The converter restores that default action in its `finally` block, so it can also die by `SIGPROF`.
+  - Linux (`node:24-bookworm`, linux/amd64, 4 CPUs, kernel 7.0.14-linuxkit): 0 false signals in 20,000 cycles with
+    8 workers and in 20,000 with 0. So production on Fly (Linux) does not get false signals.
+  - Not the cause: child processes. `ITIMER_PROF` counted 0.001 s while a child process spent 3 s of CPU. Not the
+    cause: CPU time that goes back. No thread, process or `getrusage` reading went down in 15 million reads.
+  - In 30 converter runs with the timer under watch, the timer counted 0.02 to 0.07 s less than the process's own
+    CPU (`getrusage`), and no false signal came. A false signal is a single event, not a timer that counts too fast.
+  - The kernel code is not open for this release, so the exact kernel path is not known. A likely path: a thread
+    that takes the profiling-timer step at a clock tick reads the timer as set, and then reads it as zero because
+    the main thread cleared it, and takes zero as "expired".
 
 ### B-085 — Deep zoom: the camera mode is "follow", not "free", when the wheel stops (hosted 3 times; reproduces in CI emulation)
 
