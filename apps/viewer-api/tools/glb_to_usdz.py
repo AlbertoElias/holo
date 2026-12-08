@@ -1675,8 +1675,16 @@ def _own_cpu_seconds():
 if __name__ == "__main__":
     if len(sys.argv) not in (3, 5) or len(sys.argv) == 5 and sys.argv[3] != "--seed":
         sys.exit(f"Usage: {sys.argv[0]} <input.glb> <output.usdz> [--seed <hologram id>]")
+    code = 0
     try:
         convert_glb_to_usdz(sys.argv[1], sys.argv[2], sys.argv[4] if len(sys.argv) == 5 else None)
     except Exception as error:
         print(f"Quick Look conversion failed: {error}", file=sys.stderr)
-        sys.exit(1)
+        code = 1
+    # Exit without interpreter finalization (B-070). Finalization sets
+    # SIGPROF back to its default action, which ends the process, before it
+    # unloads numpy and USD, so a late false SIGPROF from macOS would make a
+    # finished conversion die by signal. The output is closed at this point.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
