@@ -10,6 +10,7 @@ it is in flight: scope, acceptance criteria, and evidence live there, not in
 | --- | --- | --- |
 | AI prompt to hologram on mobile (BYOK + cheap LLM, Kokoro voice, private preview → revise → Post) | Delivered 2026-11-27 | [prompt-to-hologram.md](prompt-to-hologram.md) |
 | 1-tap prop staging in mobile selfie (Option 2, Slice 2B) | Verifying | [selfie-prop-staging.md](selfie-prop-staging.md) |
+| One contact idea and a pose look (trial: an AI author writes who touches what, with no distances or angles) | Reviewed; the trial build is in progress (pose look first) | [contact-and-pose-look.md](contact-and-pose-look.md) |
 | Live face and gestures in mobile selfie (Option 2, Slice 1) | Implementing | [selfie-gestures.md](selfie-gestures.md) |
 | Lint with Oxlint and typecheck with the stable native `tsc` in every package (same rules on the same files; lint 6 to 8 times faster) | Delivered 2026-11-26 | [oxlint-tsgo.md](archive/oxlint-tsgo.md) |
 | A hosted pre-merge gate: `pnpm run verify:hosted` runs the hosted test jobs on the branch merged with `origin/main`, and `main` skips the suites it passed | Complete | [hosted-branch-gate.md](archive/hosted-branch-gate.md) |

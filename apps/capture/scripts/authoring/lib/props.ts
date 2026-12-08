@@ -58,7 +58,8 @@ export interface Prop {
   /** In the object frame. */
   readonly bounds: THREE.Box3;
   readonly anchors: ReadonlyMap<string, THREE.Vector3>;
-  readonly grip?: { readonly center: THREE.Vector3; readonly axis: THREE.Vector3; readonly radius: number };
+  /** Set once from the object's surface when a `contact` with `fit: grip` names an object with no grip of its own. */
+  grip?: { readonly center: THREE.Vector3; readonly axis: THREE.Vector3; readonly radius: number };
   readonly tool?: { readonly tip: THREE.Vector3; readonly axis: THREE.Vector3 };
   /** Half the smaller of its width and depth: how far a holding hand hangs out from the thigh. */
   readonly halfWidth: number;
@@ -236,6 +237,128 @@ export function partGeometry(p: Part): THREE.BufferGeometry {
   g.translate(0, 0.5, 0);
   g.applyMatrix4(new THREE.Matrix4().compose(p.at, p.rotation, p.size));
   return g;
+}
+
+/** True when a point in the object frame is inside the part. */
+function insidePart(p: Part, local: THREE.Vector3): boolean {
+  const u = local.clone().sub(p.at).applyQuaternion(p.rotation.clone().invert()).divide(p.size);
+  u.y -= 0.5;
+  const r2 = u.x * u.x + u.z * u.z;
+  if (p.shape === 'box') return Math.abs(u.x) <= 0.5 && Math.abs(u.y) <= 0.5 && Math.abs(u.z) <= 0.5;
+  if (p.shape === 'sphere') return r2 + u.y * u.y <= 0.25;
+  if (Math.abs(u.y) > 0.5) return false;
+  return p.shape === 'cylinder' ? r2 <= 0.25 : Math.sqrt(r2) <= (0.5 - u.y) / 2;
+}
+
+/** How deep a point of the object frame is in a part (metres; below 0 outside, about as far as the part). */
+function partDepth(p: Part, local: THREE.Vector3): number {
+  const u = local.clone().sub(p.at).applyQuaternion(p.rotation.clone().invert());
+  u.y -= p.size.y / 2;
+  const h = p.size.clone().multiplyScalar(0.5);
+  if (p.shape === 'box') {
+    const d = new THREE.Vector3(h.x - Math.abs(u.x), h.y - Math.abs(u.y), h.z - Math.abs(u.z));
+    if (d.x > 0 && d.y > 0 && d.z > 0) return Math.min(d.x, d.y, d.z);
+    return -new THREE.Vector3(Math.max(0, -d.x), Math.max(0, -d.y), Math.max(0, -d.z)).length();
+  }
+  // A round shape: how far in, as a fraction of its half sizes, times the least half size.
+  const radial = Math.hypot(u.x / h.x, u.z / h.z);
+  const m = p.shape === 'sphere' ? Math.hypot(radial, u.y / h.y)
+    : Math.max(p.shape === 'cone' ? radial / Math.max(1e-6, 0.5 - u.y / p.size.y) : radial, Math.abs(u.y) / h.y);
+  return (1 - m) * Math.min(h.x, h.y, h.z);
+}
+
+/** How deep a point of the object frame is in the object as a world change has moved it now (metres; below 0 outside). */
+export function propDepth(prop: Prop, local: THREE.Vector3): number {
+  let most = -Infinity;
+  for (const part of prop.changed ?? prop.parts) most = Math.max(most, partDepth(part, local));
+  return most;
+}
+
+/** The part of an object (unmoved by a change) whose surface is nearest a point of the object frame. */
+export function nearestPart(prop: Prop, local: THREE.Vector3): Part {
+  let best = prop.parts[0]!;
+  for (const q of prop.parts) if (Math.abs(partDepth(q, local)) < Math.abs(partDepth(best, local))) best = q;
+  return best;
+}
+
+/** Points on the skin of an object's parts (not inside another part) with their outward normals, in the object frame, unmoved by a change. */
+export function surfaceSamples(prop: Prop): { p: THREE.Vector3; n: THREE.Vector3; margin: number }[] {
+  const out: { p: THREE.Vector3; n: THREE.Vector3; margin: number }[] = [];
+  const probe = new THREE.Vector3();
+  const add = (p: THREE.Vector3, n: THREE.Vector3, margin = Infinity): void => {
+    probe.copy(p).addScaledVector(n, 0.001);
+    if (!prop.parts.some((q) => insidePart(q, probe))) out.push({ p, n, margin });
+  };
+  const STEPS = 12;
+  for (const part of prop.parts) {
+    if (part.shape !== 'box') {
+      const g = partGeometry(part);
+      const pos = g.getAttribute('position');
+      const nor = g.getAttribute('normal');
+      for (let i = 0; i < pos.count; i += 1) add(new THREE.Vector3().fromBufferAttribute(pos, i), new THREE.Vector3().fromBufferAttribute(nor, i).normalize());
+      g.dispose();
+      continue;
+    }
+    // A box: a grid on each face (its eight corners alone say nothing of a face).
+    for (let axis = 0; axis < 3; axis += 1) for (const sign of [-1, 1]) {
+      const n = new THREE.Vector3().setComponent(axis, sign).applyQuaternion(part.rotation);
+      const [a1, a2] = [0, 1, 2].filter((x) => x !== axis) as [number, number];
+      for (let i = 0; i <= STEPS; i += 1) for (let j = 0; j <= STEPS; j += 1) {
+        const u = new THREE.Vector3().setComponent(axis, sign * 0.5).setComponent(a1, i / STEPS - 0.5).setComponent(a2, j / STEPS - 0.5);
+        u.y += 0.5;
+        // How far the point is from the nearest edge of its face (a palm centred on an edge hangs half off).
+        const margin = Math.min((0.5 - Math.abs(i / STEPS - 0.5)) * part.size.getComponent(a1), (0.5 - Math.abs(j / STEPS - 0.5)) * part.size.getComponent(a2));
+        add(u.multiply(part.size).applyQuaternion(part.rotation).add(part.at), n.clone(), margin);
+      }
+    }
+  }
+  return out;
+}
+
+/** The step (metres) and the most depth the grip's thickness is read to, through the object. */
+const GRIP_DEPTH_STEP = 0.002;
+const GRIP_DEPTH_MAX = 0.4;
+
+/**
+ * A grip found on an object's surface (a `contact` with `fit: grip`), in the object frame. `toward` is a unit
+ * direction to the hand's shoulder and `up` is the world's up, both in the object frame. The point is the surface
+ * point that faces the shoulder most (the near side, on the line of reach). The axis (across the palm) is up made
+ * square to the line of reach: the hand comes with the thumb up and the wrist straight, as
+ * the authored grips of the regression pieces do (stone-sE: 0.4 mm, 4.7°).
+ * The center is inside the object at half its thickness under the point, and that half thickness is the radius.
+ */
+export function surfaceGrip(prop: Prop, toward: THREE.Vector3, up: THREE.Vector3): { center: THREE.Vector3; axis: THREE.Vector3; radius: number } {
+  let best: { p: THREE.Vector3; n: THREE.Vector3; score: number } | undefined;
+  const over = up.clone().addScaledVector(toward, -up.dot(toward));
+  if (over.length() < 1e-3) throw new Error(`object ${prop.id}: the hand is straight over it, so the grip has no direction`);
+  over.normalize();
+  const probe = new THREE.Vector3();
+  for (const part of prop.parts) {
+    const g = partGeometry(part);
+    const pos = g.getAttribute('position');
+    const nor = g.getAttribute('normal');
+    for (let i = 0; i < pos.count; i += 1) {
+      const p = new THREE.Vector3().fromBufferAttribute(pos, i);
+      const n = new THREE.Vector3().fromBufferAttribute(nor, i).normalize();
+      // Skin of the union only: a point a little out along its normal must be outside every part.
+      probe.copy(p).addScaledVector(n, 0.001);
+      if (prop.parts.some((q) => insidePart(q, probe))) continue;
+      const score = n.dot(toward);
+      if (!best || score > best.score) best = { p, n, score };
+    }
+    g.dispose();
+  }
+  if (!best) throw new Error(`object ${prop.id}: no surface to grip`);
+  const { p, n } = best;
+  let depth = 0;
+  for (let s = GRIP_DEPTH_STEP; s <= GRIP_DEPTH_MAX; s += GRIP_DEPTH_STEP) {
+    probe.copy(p).addScaledVector(n, -s);
+    if (!prop.parts.some((q) => insidePart(q, probe))) break;
+    depth = s;
+  }
+  const radius = Math.max(DEFAULT_GRIP_RADIUS, depth / 2);
+  const axis = over.clone();
+  return { center: p.clone().addScaledVector(n, -radius), axis: axis.normalize(), radius };
 }
 
 /** A point given in an object's frame, in the world, at its current pose. */

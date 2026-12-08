@@ -119,8 +119,77 @@ export type Direction = Timing & (
       /** A wave's palm faces this point (default straight ahead). */ readonly at?: Point;
     }
   | { readonly kind: 'state'; readonly name: StateName; readonly strength?: number; /** What the state is about: the head turns to it. */ readonly at?: Point }
+  /**
+   * A palm onto a surface (trial, `docs/features/contact-and-pose-look.md`): no distance and no angle. `on` is
+   * `<performer>.<surface>` (one of `CONTACT_SURFACES`) or an object's id. `fit` `rest` lays the palm flat on it
+   * (on an object it follows the object's world change: a door that swings); `grip` (on an object only) gives the
+   * object's take its grip, found on the surface.
+   */
+  | { readonly kind: 'contact'; readonly part: ContactPart; readonly on: string; readonly fit: 'rest' | 'grip' }
 );
+
+/** The body parts that can make a contact (a palm only in the trial). */
+export const CONTACT_PARTS = ['leftPalm', 'rightPalm'] as const;
+export type ContactPart = (typeof CONTACT_PARTS)[number];
+/** The surfaces of a performer a contact can be on: humanoid bones with skin of their own (`leftShoulder` is the root near the neck, so it is not one). */
+export const CONTACT_SURFACES = [
+  'head', 'neck', 'upperChest', 'chest', 'spine', 'hips',
+  'leftUpperArm', 'rightUpperArm', 'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand',
+  'leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg'
+] as const;
+export const contactSide = (d: { readonly part: ContactPart }): Side => (d.part === 'leftPalm' ? 'left' : 'right');
+/** The hand a hand direction moves (reach, take, put, aim, contact). */
+export function handSideOf(d: Direction): Side | undefined {
+  if (d.kind === 'contact') return contactSide(d);
+  return d.kind === 'reach' || d.kind === 'take' || d.kind === 'put' || d.kind === 'aim' ? d.side : undefined;
+}
 export type DirectionKind = Direction['kind'];
+
+/** What is wrong with a contact's names, each with the names it can use. */
+function contactProblems(sheet: BeatSheet, b: Beat, d: Extract<Direction, { kind: 'contact' }>): string[] {
+  const out: string[] = [];
+  if (!(CONTACT_PARTS as readonly string[]).includes(d.part)) out.push(`no part ${d.part} (${CONTACT_PARTS.join(', ')})`);
+  if (d.fit !== 'rest' && d.fit !== 'grip') out.push(`fit ${String(d.fit)} is rest or grip`);
+  else if (d.fit === 'grip') {
+    // A grip is on an object only in the trial. On an object's anchor (`door.handle`) the fist holds the anchor and
+    // follows the object's change; on an object id it gives that object's take its grip, and the take holds it.
+    const objects = sheet.objects ?? {};
+    const dot = typeof d.on === 'string' ? d.on.indexOf('.') : -1;
+    if (dot > 0) {
+      const owner = objects[d.on.slice(0, dot)];
+      const anchor = d.on.slice(dot + 1);
+      const names = owner ? [...Object.keys(owner.anchors ?? {}), ...(owner.parts ?? []).flatMap((p) => (p.name ? [p.name] : []))] : [];
+      if (!owner) out.push(`on ${d.on}: no object ${d.on.slice(0, dot)} (${Object.keys(objects).join(', ') || 'none'})`);
+      else if (!names.includes(anchor)) out.push(`on ${d.on}: no anchor ${anchor} (${names.join(', ') || 'none'})`);
+      return out;
+    }
+    const o = typeof d.on === 'string' ? objects[d.on] : undefined;
+    if (!o) out.push(`on ${String(d.on)}: fit grip is on an object (${Object.keys(objects).join(', ') || 'none'})`);
+    else if (o.grip !== undefined) out.push(`on ${d.on}: the object has its own grip; remove it, the contact finds the grip on its surface`);
+    else {
+      const side = contactSide(d);
+      const r = resolveTiming(b, d);
+      const take = sheet.beats.some((x) => x.performer === b.performer && x.directions.some((y) => {
+        if (y.kind !== 'take' || y.side !== side || y.object !== d.on) return false;
+        const q = resolveTiming(x, y);
+        return q.start < r.end && r.start < q.end;
+      }));
+      if (!take) out.push(`on ${d.on}: a grip needs a take of ${d.on} by the ${side} hand at the same time (the take holds it)`);
+    }
+    return out;
+  }
+  // A rest on an object: `on` is the object's id (a door, a table), with no surface name.
+  if (typeof d.on === 'string' && !d.on.includes('.') && sheet.objects?.[d.on]) return out;
+  const dot = typeof d.on === 'string' ? d.on.indexOf('.') : -1;
+  const who = dot > 0 ? d.on.slice(0, dot) : '';
+  const surface = dot > 0 ? d.on.slice(dot + 1) : '';
+  const others = sheet.performers.map((p) => p.id).filter((id) => id !== b.performer);
+  if (dot <= 0) out.push(`on ${String(d.on)} is <performer>.<surface> or an object (performers: ${others.join(', ') || 'none'}; surfaces: ${CONTACT_SURFACES.join(', ')}; objects: ${Object.keys(sheet.objects ?? {}).join(', ') || 'none'})`);
+  else if (who === b.performer) out.push(`on ${d.on}: a contact on the performer's own body is not in the trial`);
+  else if (!others.includes(who)) out.push(`on ${d.on}: no performer ${who} (${others.join(', ') || 'none'})`);
+  else if (!(CONTACT_SURFACES as readonly string[]).includes(surface)) out.push(`on ${d.on}: no surface ${surface} (${CONTACT_SURFACES.join(', ')})`);
+  return out;
+}
 
 /** Fields each direction kind takes (the type above, at run time), so a sheet with a wrong field name fails with the name. */
 const TIMING_FIELDS: readonly string[] = ['anticipation', 'attack', 'hold', 'settle', 'delay'];
@@ -140,6 +209,7 @@ const DIRECTION_FIELDS = {
   drop: { required: ['side', 'object'], optional: [] },
   gesture: { required: ['name'], optional: ['side', 'count', 'strength', 'at'] },
   state: { required: ['name'], optional: ['strength', 'at'] },
+  contact: { required: ['part', 'on', 'fit'], optional: [] },
 } as const satisfies Record<Direction['kind'], { required: readonly string[]; optional: readonly string[] }>;
 
 export interface Beat {
@@ -387,6 +457,7 @@ export const DEFAULT_TIMING: Readonly<Record<DirectionKind, Required<Omit<Timing
   look: { anticipation: 0.08, attack: 0.35, settle: 0.5 },
   expression: { anticipation: 0, attack: 0.35, settle: 0.6 },
   reach: { anticipation: 0.25, attack: 0.75, settle: 0.8 },
+  contact: { anticipation: 0.25, attack: 0.75, settle: 0.8 },
   hand: { anticipation: 0, attack: 0.3, settle: 0.5 },
   weight: { anticipation: 0.2, attack: 0.6, settle: 0.7 },
   bend: { anticipation: 0.2, attack: 0.8, settle: 0.8 },
@@ -786,9 +857,11 @@ export function validateSheet(sheet: BeatSheet): string[] {
       if (d.kind === 'crouch' && d.amount !== undefined && !(d.amount >= 0 && d.amount <= 1)) problems.push(`${where}: amount is 0 to 1 (1 is the deepest crouch)`);
       if (d.kind === 'bend' && d.amount !== undefined && !(d.amount >= 0 && d.amount <= 1)) problems.push(`${where}: amount is 0 to 1 (1 is the deepest bend)`);
       if (d.kind === 'reach' && !(d.stopShort >= 0)) problems.push(`${where}: stopShort must be ≥ 0`);
+      if (d.kind === 'contact') problems.push(...contactProblems(sheet, b, d).map((x) => `${where}: ${x}`));
       if (d.kind === 'turn' && d.degrees === undefined && d.toward === undefined) problems.push(`${where}: needs degrees or toward`);
       if ((d.kind === 'take' || d.kind === 'put' || d.kind === 'drop') && !objects.has(d.object)) problems.push(`${where}: no object ${d.object}`);
-      if (d.kind === 'take' && sheet.objects?.[d.object] && !sheet.objects[d.object]!.grip) problems.push(`${where}: ${d.object} has no grip`);
+      // A take of an object with no grip needs a grip contact of the same hand on it (the grip is found on the surface).
+      if (d.kind === 'take' && sheet.objects?.[d.object] && !sheet.objects[d.object]!.grip && !b.directions.some((y) => y.kind === 'contact' && y.fit === 'grip' && y.on === d.object && contactSide(y) === d.side)) problems.push(`${where}: ${d.object} has no grip (give it one, or add a contact with fit grip on it)`);
       if (d.kind === 'put' && (d.at === undefined) === (d.on === undefined)) problems.push(`${where}: give at or on`);
       if (d.kind === 'put' && d.on !== undefined && (!objects.has(d.on) || d.on === d.object)) problems.push(`${where}: on ${d.on}: no other object`);
       if (d.kind === 'put' && pointObjects(d.at, objects, sheet.marks).includes(d.object)) problems.push(`${where}: an object cannot be put down at a point on itself`);
@@ -824,6 +897,12 @@ export function validateSheet(sheet: BeatSheet): string[] {
           }));
           if (!covered) problems.push(`${where}: an aim needs a reach of the ${d.side} hand around it (from before ${r.at.toFixed(2)} s to after ${(r.at + r.attack + r.hold).toFixed(2)} s)`);
         }
+      }
+      if (d.kind === 'contact' && d.fit === 'rest' && d.on.includes('.')) {
+        // A mutual contact (a handshake, a hug) is not in the trial: the target is solved before the one who touches.
+        const on = d.on.slice(0, d.on.indexOf('.'));
+        const back = sheet.beats.filter((x) => x.performer === on).flatMap((x) => x.directions.flatMap((y) => (y.kind === 'contact' && y.on.startsWith(`${b.performer}.`) ? [resolveTiming(x, y)] : [])));
+        if (back.some((q) => q.start < r.end && r.start < q.end)) problems.push(`${where}: ${on} touches ${b.performer} at the same time: a mutual contact (a handshake, a hug) is not possible yet`);
       }
       if (d.kind === 'reach') {
         const h = holdingAt(b.performer, d.side, r.at);

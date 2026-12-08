@@ -16,13 +16,13 @@ import type { FaceGaze, FaceWeights } from '../../../src/face/faceTypes.ts';
 import { resetPose, type LoadedAvatar } from './avatar.ts';
 import { blinkCap, bothEyes, BLINK_SHUT, clampGaze, EyeMeter, eyeView, type EyeReport, type EyeView } from './eye-view.ts';
 import { armAngles, ArmMeter, PairMeter, armPoints, armSkin, BodySkin, measureArmBody, partDepth, skinned, propNormal, propParts, propSurface, type ArmBody, type ArmReport, type PairReport } from './arm-quality.ts';
-import { FACE_MIXES, GESTURES, cueTime, STATE_FACES, envelope, gestureCycle, holdingsOf, pointObjects, resolveTiming, validateSheet, type BeatSheet, type Direction, type Holding, type ObjectSpec, type PerformerSpec, type Place, type Point, type Resolved, type Side } from './beats.ts';
+import { FACE_MIXES, GESTURES, cueTime, STATE_FACES, envelope, gestureCycle, holdingsOf, pointObjects, resolveTiming, contactSide, handSideOf, CONTACT_SURFACES, validateSheet, type BeatSheet, type Direction, type Holding, type ObjectSpec, type PerformerSpec, type Place, type Point, type Resolved, type Side } from './beats.ts';
 import { FINGERS, HAND_SHAPES, blendPose, shapePose, type FingerName, type HandPose } from './hands.ts';
 import { elbowPole } from '../../../src/ik/armPoseModel.ts';
-import { armRestOffset, bodyUp, hangArm, keepingTwist, rollHand, moveBoneWorld, orientHand, plantFeet, restElbowHint, rotateBoneWorld, solveArm, steadyTwist, shareTwist, easeTwist, toWorld, turnBody, TURN_SHARE } from './pose.ts';
+import { armRestOffset, bodyUp, hangArm, keepingTwist, rollHand, moveBoneWorld, orientHand, plantFeet, restElbowHint, rotateBoneWorld, solveArm, WRIST_LIMITS, steadyTwist, shareTwist, easeTwist, toWorld, turnBody, TURN_SHARE } from './pose.ts';
 import { speakingAt, visemesAt, type LineLips } from './lips.ts';
 import { busy, faceAt, fidgetAt, finishedBy, GLANCE_BLINK_DEG, glanceAt, glanceChest, LIFE_FIDGET, LIFE_SIGH, LIFE_WEIGHT, lifeSchedule, MASK_PAD, MASKED_BY, postureAt, sighAt, weightAt, attendArmsAt, attendGate, attendNodAt, attendSchedule, ATTEND_ARMS, type AttendSchedule, type LifeSchedule } from './life.ts';
-import { buildProp, changedPoint, propWorld, setChange, type LoadedSource, type Prop } from './props.ts';
+import { buildProp, changedPoint, nearestPart, propDepth, propWorld, setChange, surfaceGrip, surfaceSamples, type LoadedSource, type Prop } from './props.ts';
 import { changePoseAt } from './world.ts';
 import { phaseSync } from './phases.ts';
 import { isPlace, measureBody, resolvePlace, type Body, type PlaceFrame } from './stage.ts';
@@ -160,6 +160,8 @@ const CROUCH_OVER = 0.06;
 const SHRUG_FACE: Partial<Record<FaceChannel, number>> = { browInnerUp: 0.4, browOuterUpLeft: 0.45, browOuterUpRight: 0.45, mouthShrugLower: 0.5, mouthPressLeft: 0.2, mouthPressRight: 0.2 };
 const RUB_HAND = { low: { thumb: 0.5, index: 0.45, middle: 0.66 }, high: { thumb: 0.75, index: 0.62, middle: 0.5 }, ring: 0.7, little: 0.74, spread: 0.05 } as const;
 const CHEST_PALM: HandPose = { curl: { thumb: 0.15, index: 0.1, middle: 0.12, ring: 0.16, little: 0.2 }, spread: 0.2 };
+/** A palm at rest on a surface (a contact): flatter than on a chest, so curled fingers do not go into a round limb. */
+const REST_PALM: HandPose = { curl: { thumb: 0.08, index: 0.02, middle: 0.02, ring: 0.02, little: 0.02 }, spread: 0.15 };
 const CLASP_HAND: HandPose = { curl: { thumb: 0.3, index: 0.35, middle: 0.4, ring: 0.45, little: 0.5 }, spread: 0.08 };
 
 export interface PerformerTrack {
@@ -219,6 +221,31 @@ export interface ObjectReport {
   readonly grips: { beat: string; object: string; side: Side; distance: number; angle: number }[];
   readonly puts: { beat: string; object: string; side: Side; distance: number; tilt: number }[];
   readonly aims: { beat: string; object: string; side: Side; residual: number }[];
+  /** Each contact over its hold: the gap at the palm's center and the deepest hand skin in the target, metres (trial). */
+  readonly contacts: ContactRow[];
+}
+
+/** A contact as measured over its hold frames. */
+export interface ContactRow {
+  readonly beat: string; readonly performer: string; readonly part: string; readonly on: string; readonly fit: string;
+  /** The skin point chosen, in the target bone's frame (metres), and when it was chosen. */
+  readonly point: readonly [number, number, number]; readonly chosenAt: number;
+  readonly frames: number;
+  /** Largest gap from the palm's center out to the target's skin (0 when it is on or in it). */
+  readonly gap: number;
+  /** Largest gap from the palm's own skin (within 3 cm of the palm's center) to the target's skin: a second number beside `gap`. */
+  readonly skinGap: number;
+  /** The least share, over the hold frames, of the hand's palm-side skin samples (palm and fingers) within 5 mm of the target's skin or in it. */
+  readonly near: number;
+  /** Deepest point of the hand's skin inside the target's skin. */
+  readonly sink: number;
+  /** The most the hand ended short of lying flat on the surface (degrees), and the wrist limits that stopped it. */
+  readonly short: number;
+  readonly notPossible?: string;
+  /** On a limb: the fingers across it (wrapped round it) or along it (when the wrist could not turn the hand across at the hold). */
+  readonly layout?: 'across' | 'along';
+  /** Each hold frame: time (s), gap and sink (mm), short (degrees). */
+  readonly byFrame: readonly { readonly t: number; readonly gap: number; readonly skinGap: number; readonly near: number; readonly sink: number; readonly short: number }[];
 }
 
 export interface SolvedTake {
@@ -345,8 +372,12 @@ function solveOnce(sheet: BeatSheet, avatars: Map<string, LoadedAvatar>, sources
   stage.restBones.clear();
   stage.goals.clear();
   stage.swivels.clear();
+  stage.gripFrom.clear();
+  stage.handleGrips.clear();
   stage.restsOn.clear();
-  stage.report = { grips: [], puts: [], aims: [] };
+  stage.report = { grips: [], puts: [], aims: [], contacts: [] };
+  stage.contacts.clear();
+  stage.contactSkins.clear();
   stage.first = sheet.performers[0]!.id;
   for (const [k, v] of Object.entries(sheet.marks ?? {})) stage.marks.set(k, v);
   const fps = sheet.fps ?? 30;
@@ -361,7 +392,9 @@ function solveOnce(sheet: BeatSheet, avatars: Map<string, LoadedAvatar>, sources
     a.frame.position.set(spec.at[0], 0, spec.at[1]);
     a.frame.quaternion.copy(yawQuat(spec.facing));
     a.frame.updateMatrixWorld(true);
-    const dirs = sheet.beats.filter((b) => b.performer === spec.id).flatMap((b) => b.directions.map((d0) => {
+    // A grip contact on an object gives only its take's grip (found on the surface when the take first needs it): the take moves the hand.
+    for (const b of sheet.beats) if (b.performer === spec.id) for (const d of b.directions) if (d.kind === 'contact' && d.fit === 'grip' && !d.on.includes('.')) stage.gripFrom.set(d.on, a.arms[contactSide(d)].upperArm);
+    const dirs = sheet.beats.filter((b) => b.performer === spec.id).flatMap((b) => b.directions.filter((d0) => !(d0.kind === 'contact' && d0.fit === 'grip' && !d0.on.includes('.'))).map((d0) => {
       // A hand gesture is the right hand's unless it names one (so it masks only that hand's life).
       const d: Direction = d0.kind === 'gesture' && GESTURES[d0.name].hand && !d0.side ? { ...d0, side: 'right' } : d0;
       const r = resolveTiming(b, d);
@@ -398,6 +431,15 @@ function solveOnce(sheet: BeatSheet, avatars: Map<string, LoadedAvatar>, sources
     const other = m && cast.find((o) => o.spec.id === m[1]);
     if (other && other !== c) other.touched[m[2] as Side].push(r);
   }
+  // A contact holds the touched arm's life still too, and its target is solved first in each frame.
+  for (const c of cast) for (const r of c.dirs) {
+    const d = r.direction;
+    if (d.kind !== 'contact' || d.fit === 'grip' || !d.on.includes('.')) continue;
+    const other = contactTarget(cast, d);
+    const m = /^(left|right)(UpperArm|LowerArm|Hand)$/.exec(d.on.slice(d.on.indexOf('.') + 1));
+    if (m && other !== c) other.touched[m[1] as Side].push(r);
+  }
+  const order = contactOrder(cast);
   // Measures and landmarks from each performer's rest pose, then the set, placed on the first frame.
   for (const c of cast) {
     solveFrame(cast, { ...c, dirs: [] }, 0, 1 / fps, false, false);
@@ -449,7 +491,8 @@ function solveOnce(sheet: BeatSheet, avatars: Map<string, LoadedAvatar>, sources
     solving.f = f;
     // The shapes as the viewer sees them now: a door that has swung open is not in the way of a reach (B-104).
     for (const st of stage.props.values()) setChange(st.prop, changePoseAt(sheet, st.prop.id, t));
-    cast.forEach((c, ci) => {
+    order.forEach((ci) => {
+      const c = cast[ci]!;
       fixPersistent(cast, c, t);
       solveFrame(cast, c, t, 1 / fps, life, flat);
       const tr = tracks[ci]!;
@@ -496,6 +539,25 @@ function solveOnce(sheet: BeatSheet, avatars: Map<string, LoadedAvatar>, sources
     props.forEach((pt) => { pt.prop.position.toArray(pt.position, f * 3); pt.prop.quaternion.toArray(pt.rotation, f * 4); });
   }
   tracks.forEach((tr, ci) => { tr.arms = meters[ci]!.report(); tr.eyes = eyeMeters[ci]!.report(); });
+  cast.forEach((c) => c.dirs.forEach((r) => {
+    const d = r.direction;
+    if (d.kind !== 'contact') return;
+    if (d.fit === 'grip') {
+      const g = stage.handleGrips.get(r);
+      if (g) stage.report.grips.push({ beat: r.beat.id, object: d.on, side: contactSide(d), distance: round(g.distance, 10000), angle: round(g.angle, 10) });
+      return;
+    }
+    const k = stage.contacts.get(d);
+    const mm = (v: number): number => round(v, 1e5);
+    stage.report.contacts.push({
+      beat: r.beat.id, performer: c.spec.id, part: d.part, on: d.on, fit: d.fit,
+      point: k ? [mm(k.local.x), mm(k.local.y), mm(k.local.z)] : [0, 0, 0], chosenAt: k ? round(k.chosenAt, 1000) : NaN,
+      frames: k?.frames ?? 0, gap: mm(k?.gap ?? NaN), skinGap: mm(k?.skinGap ?? NaN), near: round(k?.near ?? 0, 100), sink: mm(k?.sink ?? NaN), short: round(k?.short ?? 0, 10),
+      ...(k?.need ? { notPossible: k.need } : {}),
+      ...(k?.layout ? { layout: k.layout } : {}),
+      byFrame: (k?.byFrame ?? []).map((x) => ({ t: round(x.t, 1000), gap: round(x.gap * 1000, 10), skinGap: round(x.skinGap * 1000, 10), near: round(x.near, 100), sink: round(x.sink * 1000, 10), short: round(x.short, 10) }))
+    });
+  }));
   return { sheet, fps, times, tracks, props, objects: stage.report, pairs: pairMeter.report() };
 }
 
@@ -569,10 +631,18 @@ const stage = {
   /** Each performer's bone world matrices in the rest pose, for worn objects. */
   restBones: new Map<string, Map<string, THREE.Matrix4>>(),
   goals: new Map<Direction, { point: THREE.Vector3; axis?: THREE.Vector3; upright?: THREE.Quaternion }>(),
-  report: { grips: [], puts: [], aims: [] } as ObjectReport,
+  report: { grips: [], puts: [], aims: [], contacts: [] } as ObjectReport,
+  /** Each contact's skin point, chosen once in the target bone's frame, and its measure so far. */
+  contacts: new Map<Direction, { bone?: THREE.Object3D; prop?: Prop; child?: THREE.Object3D; local: THREE.Vector3; localN: THREE.Vector3; chosenAt: number; frames: number; gap: number; skinGap: number; near: number; sink: number; short: number; need?: string; layout?: 'across' | 'along'; byFrame: { t: number; gap: number; skinGap: number; near: number; sink: number; short: number }[] }>(),
+  /** Each target's skin, posed once a frame (the take time it was posed at). */
+  contactSkins: new Map<object, { t: number; skin: BodySkin }>(),
   swivels: new Map<Direction, number>(),
   /** What each object is set down on in the sheet (its `on`). */
-  restsOn: new Map<string, string>()
+  restsOn: new Map<string, string>(),
+  /** The upper arm of the hand whose `contact` with `fit: grip` is on an object with no grip of its own: the grip is found on its surface, facing that shoulder. */
+  gripFrom: new Map<string, THREE.Object3D>(),
+  /** The worst fist-to-handle distance (metres) and angle (degrees) of each grip on an anchor while it holds. */
+  handleGrips: new Map<Resolved, { distance: number; angle: number }>()
 };
 const solving = { t: 0, f: 0 };
 
@@ -756,6 +826,528 @@ const LEG_CLEAR_OUT = 0.5;
  * surface's normal; a forearm or upper arm moves the elbow out instead, so
  * the hand stays where it was sent. The hand keeps its turn and its fingers.
  */
+/** How far the palm's center sits out from the skin point it rests on, metres (the palm's own skin). */
+const CONTACT_REST = 0.001;
+/** The straightest finger curl a resting palm takes: the knuckles bend back about 29°, as a hand pressed flat does. */
+const FINGER_FLAT = -0.35;
+/** The thumb's: it swings back off the palm side about 15° (its joints turn less than a finger's). */
+const THUMB_FLAT = -0.6;
+/** A contact that ends more than this short of lying flat (degrees) is reported as not possible at this angle. */
+const CONTACT_SHORT = 10;
+/** The cosine between a contact's skin normal and the line to the toucher's shoulder that the point is picked for. */
+const CONTACT_FACING = 0.25;
+/** The share of the toucher's arm length (shoulder to palm centre) that a contact point may be from the shoulder. */
+const CONTACT_REACH = 0.92;
+/** A flat palm on an object is centred at least this far (metres) from the edge of the face it lies on (half a palm's width). */
+const CONTACT_PALM_MARGIN = 0.04;
+/** On a limb, the cosine between the point's direction out from the axis and the direction to her shoulder (1: straight at her). */
+const CONTACT_SIDE = 0.6;
+/** The most the joints past a finger's knuckle wrap round a curve (a share of each joint's full bend). */
+const CONTACT_WRAP = 1;
+/** On a limb, the most the fingers may point away from across its axis, or from along it (degrees). */
+const CONTACT_ALONG = 30;
+/**
+ * A rest contact holds the fingers together, as a hand laid on someone does. The house hand's bind pose fans them
+ * (16°, 8°, 7° between neighbours); at 1 they are 7°, 2.5°, 1.3° apart, the closest (below 0 they fan wider).
+ */
+const CONTACT_SPREAD = 1;
+/** A hand skin sample faces the target when its normal is within about 70° of the target's inward normal (cosine). */
+const CONTACT_FACING_SKIN = 0.35;
+/** A hand skin sample this near the target's skin (or in it) counts as lying on it (metres). */
+const CONTACT_NEAR = 0.005;
+/** How far from the palm's center the palm skin gap reads the hand's skin (metres). */
+const CONTACT_PALM_SKIN = 0.03;
+/** The hand skin a contact's fit lets into the target's skin (the bar is 3 mm). */
+const CONTACT_SINK = 0.0025;
+/** The palm lifts a contact tries, millimetres of the palm's center off the skin point, lowest first. The center sits in front of the palm skin, so it may go in. */
+const CONTACT_LIFTS = [-10, -8, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 30, 40];
+type ContactDirection = Extract<Direction, { kind: 'contact' }>;
+
+/** The object a contact is on (`on` names an object, with no surface after a dot), or undefined for a performer. */
+/** A handle's radius (metres): an oven or cupboard bar about 2.4 cm thick. */
+const HANDLE_RADIUS = 0.012;
+
+/**
+ * A grip on an object's anchor (`on: "door.handle"`), in the world now: the anchor as the object's change moves it,
+ * and the handle's long direction, the longest side of the object's part nearest the anchor, turned with it.
+ */
+function handleGrip(d: ContactDirection): { point: THREE.Vector3; axis: THREE.Vector3; radius: number } {
+  const dot = d.on.indexOf('.');
+  const prop = stage.props.get(d.on.slice(0, dot))?.prop;
+  const local = prop?.anchors.get(d.on.slice(dot + 1));
+  if (!prop || !local) throw new Error(`contact on ${d.on}: no such object anchor`);
+  const part = nearestPart(prop, local);
+  const long = [0, 1, 2].reduce((m, i) => (part.size.getComponent(i) > part.size.getComponent(m) ? i : m), 0);
+  const turn = prop.changePose?.quaternion ?? new THREE.Quaternion();
+  const axis = new THREE.Vector3().setComponent(long, 1).applyQuaternion(part.rotation).applyQuaternion(turn).applyQuaternion(prop.quaternion).normalize();
+  return { point: propWorld(prop, changedPoint(prop, local)), axis, radius: HANDLE_RADIUS };
+}
+
+/** Records, for each grip on an anchor that holds now, how far the fist is from the handle and how far its axis turns from it. */
+function meterHandleGrips(c: Cast, t: number): void {
+  for (const r of c.dirs) {
+    const d = r.direction;
+    if (d.kind !== 'contact' || d.fit !== 'grip') continue;
+    const rig = c.a.hands[contactSide(d)];
+    if (!rig || t < r.at + r.attack - 1e-6 || t > r.at + r.attack + r.hold + 1e-6) continue;
+    c.a.frame.updateMatrixWorld(true);
+    const hg = handleGrip(d);
+    const fist = rig.fistPoint(hg.radius, new THREE.Vector3());
+    const across = new THREE.Vector3(1, 0, 0).applyQuaternion(rig.palmFrame(new THREE.Quaternion()));
+    const distance = fist.distanceTo(hg.point);
+    const angle = Math.acos(Math.min(1, Math.abs(across.dot(hg.axis)))) / DEG;
+    const worst = stage.handleGrips.get(r);
+    stage.handleGrips.set(r, { distance: Math.max(worst?.distance ?? 0, distance), angle: Math.max(worst?.angle ?? 0, angle) });
+  }
+}
+
+function contactObject(d: ContactDirection): Prop | undefined {
+  return d.on.includes('.') ? undefined : stage.props.get(d.on)?.prop;
+}
+
+/** How deep a world point is in an object as it is now (metres; below 0 outside), as `BodySkin.depth` reads a body. */
+function objectDepth(prop: Prop): { depth(q: THREE.Vector3): { depth: number } } {
+  const inv = new THREE.Quaternion();
+  const local = new THREE.Vector3();
+  return { depth: (q) => { inv.copy(prop.quaternion).invert(); return { depth: propDepth(prop, local.copy(q).sub(prop.position).applyQuaternion(inv)) }; } };
+}
+
+function contactTarget(cast: Cast[], d: ContactDirection): Cast {
+  const who = d.on.slice(0, d.on.indexOf('.'));
+  const c = cast.find((x) => x.spec.id === who);
+  if (!c) throw new Error(`contact on ${d.on}: no performer ${who}`);
+  return c;
+}
+
+/** The cast's solve order in a frame: each contact's target before the one who touches it (sheet order otherwise). */
+function contactOrder(cast: Cast[]): number[] {
+  const after = cast.map(() => new Set<number>());
+  cast.forEach((c, ci) => c.dirs.forEach((r) => {
+    if (r.direction.kind === 'contact' && r.direction.fit !== 'grip' && r.direction.on.includes('.')) after[ci]!.add(cast.indexOf(contactTarget(cast, r.direction)));
+  }));
+  const order: number[] = [];
+  const left = new Set(cast.map((_, i) => i));
+  while (left.size) {
+    const next = [...left].find((i) => [...after[i]!].every((j) => !left.has(j) || j === i));
+    if (next === undefined) throw new Error(`contacts between ${[...left].map((i) => cast[i]!.spec.id).join(' and ')} go both ways: a mutual contact (a handshake, a hug) is not possible yet`);
+    order.push(next);
+    left.delete(next);
+  }
+  return order;
+}
+
+/** The target's skin (body and both arms, as the pair bar reads it), posed as it stands now. */
+function contactSkin(target: Cast, t: number): BodySkin {
+  const hit = stage.contactSkins.get(target);
+  if (hit && hit.t === t) return hit.skin;
+  const skin = hit?.skin ?? new BodySkin([...target.armBody.body, ...target.armBody.arm.left, ...target.armBody.arm.right]);
+  target.a.scene.updateMatrixWorld(true);
+  skin.pose();
+  stage.contactSkins.set(target, { t, skin });
+  return skin;
+}
+
+/** The bone a limb surface runs to, which gives the limb's axis. */
+const LIMB_CHILD: Partial<Record<(typeof CONTACT_SURFACES)[number], VrmHumanoidBone>> = {
+  leftUpperArm: 'leftLowerArm', rightUpperArm: 'rightLowerArm', leftLowerArm: 'leftHand', rightLowerArm: 'rightHand',
+  leftUpperLeg: 'leftLowerLeg', rightUpperLeg: 'rightLowerLeg', leftLowerLeg: 'leftFoot', rightLowerLeg: 'rightFoot'
+};
+
+/**
+ * A contact's skin point and its outward normal in the world now, and for a limb its axis. The point is
+ * chosen once, the first time the contact moves the hand, from the target bone's own skin (the bind skin),
+ * and kept in that bone's frame, so it moves with the target. On a limb it is the skin on the limb's middle
+ * half that faces her shoulder across the limb's axis (the centre line of the side toward her, not an edge);
+ * elsewhere it is the skin that faces the hand's shoulder and is nearest it.
+ */
+function contactSurface(cast: Cast[], c: Cast, r: Resolved): { p: THREE.Vector3; n: THREE.Vector3; axis?: THREE.Vector3 } {
+  const d = r.direction as ContactDirection;
+  const prop = contactObject(d);
+  if (prop) return objectSurface(c, d, prop);
+  const target = contactTarget(cast, d);
+  let k = stage.contacts.get(d);
+  if (!k) {
+    const name = d.on.slice(d.on.indexOf('.') + 1);
+    const bone = target.a.humanoid.bone(name as VrmHumanoidBone);
+    if (!bone) throw new Error(`contact on ${d.on}: ${target.spec.id} has no ${name} (${CONTACT_SURFACES.join(', ')})`);
+    target.a.scene.updateMatrixWorld(true);
+    const samples = [...target.armBody.body, ...target.armBody.arm.left, ...target.armBody.arm.right].filter((x) => x.bone === bone);
+    if (!samples.length) throw new Error(`contact on ${d.on}: no skin of its own to touch (${CONTACT_SURFACES.join(', ')})`);
+    const side = contactSide(d);
+    const ch = c.a.arms[side];
+    const shoulder = ch.upperArm.getWorldPosition(new THREE.Vector3());
+    const elbow = ch.foreArm.getWorldPosition(new THREE.Vector3());
+    const wrist = ch.hand.getWorldPosition(new THREE.Vector3());
+    const palm = c.a.hands[side]?.palmCenter(new THREE.Vector3()) ?? wrist.clone();
+    // Her reach to the palm's center, less a margin so the arm does not lock straight.
+    const reach = CONTACT_REACH * (shoulder.distanceTo(elbow) + elbow.distanceTo(wrist) + wrist.distanceTo(palm));
+    const childName = LIMB_CHILD[name as keyof typeof LIMB_CHILD];
+    const child = childName ? target.a.humanoid.bone(childName) ?? undefined : undefined;
+    const a0 = bone.getWorldPosition(new THREE.Vector3());
+    const along = child ? child.getWorldPosition(new THREE.Vector3()).sub(a0) : undefined;
+    const length = along?.length() ?? 0;
+    // Across the limb's axis, toward her shoulder: the side her palm comes from (when the point is chosen, the hand
+    // still hangs at her side and can be past his limb).
+    const toward = along ? shoulder.clone().sub(a0).addScaledVector(along, -shoulder.clone().sub(a0).dot(along) / (length * length)).normalize() : undefined;
+    let best: { p: THREE.Vector3; n: THREE.Vector3; score: number } | undefined;
+    for (const x of samples) {
+      const p = new THREE.Vector3(); const n = new THREE.Vector3();
+      skinned(x, p, n);
+      const to = shoulder.clone().sub(p);
+      const dist = to.length();
+      // Out of reach scores below every point in reach, and the nearest of those first.
+      if (dist > reach) { const score = -10 - dist; if (!best || score > best.score) best = { p, n, score }; continue; }
+      if (along && toward) {
+        // On the limb: the skin's direction out from the axis, nearest to the side that faces her palm, on the middle half.
+        const s0 = p.clone().sub(a0).dot(along) / (length * length);
+        if (s0 < 0.25 || s0 > 0.75) continue;
+        const out = p.clone().sub(a0).addScaledVector(along, -s0).normalize();
+        const score = -Math.abs(out.dot(toward) - CONTACT_SIDE) - 0.2 * dist;
+        if (!best || score > best.score) best = { p, n, score };
+        continue;
+      }
+      // A palm lies on the side of the surface that her forearm runs along, so the skin normal is nearly across the
+      // line from her shoulder (a normal that faces the shoulder asks the palm to face along the forearm: past any wrist).
+      // A little toward her (cos 0.25, about 75°), then near: 10 cm nearer weighs as much as 0.2 of that cosine.
+      const score = -Math.abs(n.dot(to.divideScalar(dist)) - CONTACT_FACING) - 2 * dist;
+      if (!best || score > best.score) best = { p, n, score };
+    }
+    const q = bone.getWorldQuaternion(new THREE.Quaternion()).invert();
+    k = { bone, ...(child ? { child } : {}), local: bone.worldToLocal(best!.p.clone()), localN: best!.n.clone().applyQuaternion(q), chosenAt: solving.t, frames: 0, gap: 0, skinGap: 0, near: 1, sink: 0, short: 0, byFrame: [] };
+    stage.contacts.set(d, k);
+  }
+  const bone = k.bone!;
+  const p = bone.localToWorld(k.local.clone());
+  const n = k.localN.clone().applyQuaternion(bone.getWorldQuaternion(new THREE.Quaternion())).normalize();
+  const child = k.child;
+  if (!child) return { p, n };
+  return { p, n, axis: child.getWorldPosition(new THREE.Vector3()).sub(bone.getWorldPosition(new THREE.Vector3())).normalize() };
+}
+
+/**
+ * A contact's point on an object and its outward normal in the world now. The point is chosen once, as on a body
+ * (the surface that her forearm runs along, a little toward her, near), from the object's own parts, and kept in the
+ * object frame, so it moves with the object and with a world change of it (a door that swings).
+ */
+function objectSurface(c: Cast, d: ContactDirection, prop: Prop): { p: THREE.Vector3; n: THREE.Vector3 } {
+  let k = stage.contacts.get(d);
+  const toWorld = (local: THREE.Vector3, normal: THREE.Vector3): { p: THREE.Vector3; n: THREE.Vector3 } => {
+    const turn = prop.changePose?.quaternion ?? new THREE.Quaternion();
+    return { p: propWorld(prop, changedPoint(prop, local)), n: normal.clone().applyQuaternion(turn).applyQuaternion(prop.quaternion).normalize() };
+  };
+  if (!k) {
+    const side = contactSide(d);
+    const ch = c.a.arms[side];
+    c.a.frame.updateMatrixWorld(true);
+    const shoulder = ch.upperArm.getWorldPosition(new THREE.Vector3());
+    const elbow = ch.foreArm.getWorldPosition(new THREE.Vector3());
+    const wrist = ch.hand.getWorldPosition(new THREE.Vector3());
+    const palm = c.a.hands[side]?.palmCenter(new THREE.Vector3()) ?? wrist.clone();
+    const reach = CONTACT_REACH * (shoulder.distanceTo(elbow) + elbow.distanceTo(wrist) + wrist.distanceTo(palm));
+    let best: { local: THREE.Vector3; localN: THREE.Vector3; score: number } | undefined;
+    const all = surfaceSamples(prop);
+    const wide = all.filter((x) => x.margin >= CONTACT_PALM_MARGIN);
+    for (const x of wide.length ? wide : all) {
+      const { p, n } = toWorld(x.p, x.n);
+      const to = shoulder.clone().sub(p);
+      const dist = to.length();
+      const score = dist > reach ? -10 - dist : -Math.abs(n.dot(to.divideScalar(dist)) - CONTACT_FACING) - 2 * dist;
+      if (!best || score > best.score) best = { local: x.p, localN: x.n, score };
+    }
+    if (!best) throw new Error(`contact on ${d.on}: the object has no surface to touch`);
+    k = { prop, local: best.local, localN: best.localN, chosenAt: solving.t, frames: 0, gap: 0, skinGap: 0, near: 1, sink: 0, short: 0, byFrame: [] };
+    stage.contacts.set(d, k);
+  }
+  return toWorld(k.local, k.localN);
+}
+
+/**
+ * The wrist turn a wanted hand orientation needs from the neutral wrist, in
+ * degrees, as `orientHand` splits it (roll about the forearm, then flex and
+ * deviation), and the limits it goes past.
+ */
+function wristTurn(a: LoadedAvatar, s: Side, wanted: THREE.Quaternion): { roll: number; flex: number; radial: number } {
+  const chain = a.arms[s];
+  const rig = a.hands[s];
+  if (!rig) return { roll: 0, flex: 0, radial: 0 };
+  const parent = chain.hand.parent!.getWorldQuaternion(new THREE.Quaternion());
+  const neutral = parent.clone().multiply(chain.handBindQuaternion);
+  const delta = wanted.clone().multiply(neutral.clone().invert());
+  if (delta.w < 0) delta.set(-delta.x, -delta.y, -delta.z, -delta.w);
+  const fore = chain.hand.getWorldPosition(new THREE.Vector3()).sub(chain.foreArm.getWorldPosition(new THREE.Vector3())).normalize();
+  const roll = 2 * Math.atan2(delta.x * fore.x + delta.y * fore.y + delta.z * fore.z, delta.w) / DEG;
+  const twist = new THREE.Quaternion().setFromAxisAngle(fore, roll * DEG);
+  const swing = delta.clone().multiply(twist.clone().invert());
+  if (swing.w < 0) swing.set(-swing.x, -swing.y, -swing.z, -swing.w);
+  const rolled = twist.clone().multiply(neutral);
+  const toLocal = chain.hand.getWorldQuaternion(new THREE.Quaternion()).invert();
+  const palm = rig.palmFrame(new THREE.Quaternion());
+  const local = (v: THREE.Vector3): THREE.Vector3 => v.applyQuaternion(palm).applyQuaternion(toLocal).applyQuaternion(rolled);
+  const fingers = local(new THREE.Vector3(0, 1, 0));
+  const thumbSide = local(new THREE.Vector3(1, 0, 0));
+  const normal = local(new THREE.Vector3(0, 0, s === 'right' ? 1 : -1));
+  const angle = 2 * Math.acos(THREE.MathUtils.clamp(swing.w, -1, 1));
+  const sn = Math.sqrt(Math.max(0, 1 - swing.w * swing.w));
+  const vec = sn > 1e-8 ? new THREE.Vector3(swing.x / sn, swing.y / sn, swing.z / sn).multiplyScalar(angle) : new THREE.Vector3();
+  const flex = vec.dot(new THREE.Vector3().crossVectors(fingers, normal).normalize()) / DEG;
+  const radial = vec.dot(new THREE.Vector3().crossVectors(fingers, thumbSide).normalize()) / DEG;
+  return { roll, flex, radial };
+}
+
+/** How far, in degrees, a wanted hand orientation goes past the wrist limits in all (0 when inside them). */
+function wristExcess(a: LoadedAvatar, s: Side, wanted: THREE.Quaternion): number {
+  const { roll, flex, radial } = wristTurn(a, s, wanted);
+  const L = WRIST_LIMITS;
+  const over = (v: number, lim: number): number => Math.max(0, v - lim);
+  return over(Math.abs(roll), L.roll) + over(flex, L.flex) + over(-flex, L.extend) + over(radial, L.radial) + over(-radial, L.ulnar);
+}
+
+/** The wrist limits a wanted hand orientation goes past, as words. */
+function wristNeed(a: LoadedAvatar, s: Side, wanted: THREE.Quaternion): string[] {
+  const { roll, flex, radial } = wristTurn(a, s, wanted);
+  const L = WRIST_LIMITS;
+  const out: string[] = [];
+  if (Math.abs(roll) > L.roll) out.push(`roll ${Math.abs(roll).toFixed(0)}° (limit ${L.roll}°)`);
+  if (flex > L.flex) out.push(`flex ${flex.toFixed(0)}° (limit ${L.flex}°)`);
+  if (-flex > L.extend) out.push(`extend ${(-flex).toFixed(0)}° (limit ${L.extend}°)`);
+  if (radial > L.radial) out.push(`radial ${radial.toFixed(0)}° (limit ${L.radial}°)`);
+  if (-radial > L.ulnar) out.push(`ulnar ${(-radial).toFixed(0)}° (limit ${L.ulnar}°)`);
+  return out;
+}
+
+/**
+ * Lays each contact's palm on its surface, after arm clearing: the palm's
+ * center onto the skin point, the palm against the skin's normal, the fingers
+ * in the surface, turned the way the wrist turns least past its limits.
+ * The elbow keeps the swing that clearing gave it. The fit is solved at full
+ * contact and eased in by the contact's own curve, so the hand arrives onto
+ * the surface. The wrist stays inside its limits; a flat palm it cannot make
+ * is reported as not possible at this angle.
+ */
+function fitContacts(cast: Cast[], c: Cast, t: number): void {
+  const a = c.a;
+  for (const r of c.dirs) {
+    const d = r.direction;
+    if (d.kind !== 'contact' || d.fit === 'grip') continue;
+    const e = clamp01(handEnv(r, t, false));
+    const s = contactSide(d);
+    const hand = a.hands[s];
+    if (e === 0 || !hand) continue;
+    const ch = a.arms[s];
+    a.frame.updateMatrixWorld(true);
+    const { p, n, axis } = contactSurface(cast, c, r);
+    const k = stage.contacts.get(d)!;
+    const bones = [ch.shoulder, ch.upperArm, ch.foreArm, ch.hand, ...hand.bones()];
+    const before = bones.map((b) => b.quaternion.clone());
+    // The wanted palm frame: +Z the palm normal (into the skin for the right hand; the left hand's normal is -Z).
+    // The fingers lie in the surface; which way round is free, so it is the way the wrist turns least past its limits
+    // (the forearm's line laid onto the surface fails when the forearm points into the surface).
+    const z = s === 'right' ? n.clone().negate() : n.clone();
+    // On a limb, direction 0 is along its axis. The fingers go across it (90° or 270°) and wrap round it, the pads on
+    // the skin, as a person holds another's upper arm; along it (0° or 180°) only when the wrist cannot turn the hand
+    // across at the hold.
+    const seed = axis && Math.abs(axis.dot(n)) < 0.9 ? axis.clone() : new THREE.Vector3(0, 1, 0);
+    if (Math.abs(seed.dot(n)) > 0.9) seed.set(1, 0, 0);
+    const u = seed.addScaledVector(n, -seed.dot(n)).normalize();
+    const v = new THREE.Vector3().crossVectors(n, u);
+    const wantedFor = (deg: number): THREE.Quaternion => {
+      const y = u.clone().multiplyScalar(Math.cos(deg * DEG)).addScaledVector(v, Math.sin(deg * DEG));
+      const x = new THREE.Vector3().crossVectors(y, z).normalize();
+      const palmQ = hand.palmFrame(new THREE.Quaternion());
+      const handQ = ch.hand.getWorldQuaternion(new THREE.Quaternion());
+      return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z)).multiply(palmQ.invert()).multiply(handQ);
+    };
+    // The hand skin, laid with its palm on the point, must stay out of the target (his torso beside the arm, the
+    // arm's own curve): a millimetre inside weighs as much as a degree past a wrist limit. The hand's own shape
+    // (fingers that curl toward the palm side) is read from its present pose in the palm frame.
+    const onObject = contactObject(d);
+    const skin = onObject ? objectDepth(onObject) : contactSkin(contactTarget(cast, d), t);
+    const samples = c.armBody.hand[s];
+    const probe = new THREE.Vector3();
+    // Each finger follows the surface: it wraps as far as the skin lets it, from straight (a flat palm on a flat
+    // surface) to round a curve; a finger that sinks even when straight stays straight.
+    const fingerSamples = FINGERS.map((f) => {
+      const own = new Set<THREE.Object3D>(hand.fingerBones(f));
+      return { f, joints: hand.fingerBones(f).length, samples: samples.filter((x) => own.has(x.bone)) };
+    });
+    const fingerIn = (list: typeof samples): number => {
+      a.frame.updateMatrixWorld(true);
+      let most = -Infinity;
+      for (const sample of list) most = Math.max(most, skin.depth(skinned(sample, probe)).depth);
+      return most;
+    };
+    const fitFingers = (): void => {
+      for (const { f, joints, samples: own } of fingerSamples) {
+        if (own.length === 0) continue;
+        const flat = f === 'thumb' ? THUMB_FLAT : FINGER_FLAT;
+        let best = flat;
+        for (let k = flat; k <= 0.8 + 1e-9; k += 0.1) {
+          hand.applyFinger(f, Array.from({ length: joints }, (_, i) => (i === 0 ? k : Math.pow(Math.max(k, 0), 1 + 0.25 * i))), CONTACT_SPREAD);
+          if (fingerIn(own) > CONTACT_SINK) break;
+          best = k;
+        }
+        // Then the joints past the knuckle wrap on round a curve (a limb), the knuckle as it is: bending the knuckle
+        // first presses the finger's base in before its tip comes near.
+        const curl = (kd: number): number[] => Array.from({ length: joints }, (_, i) => (i === 0 ? best : Math.max(Math.pow(Math.max(best, 0), 1 + 0.25 * i), kd)));
+        let wrap = 0;
+        if (f !== 'thumb') {
+          for (let kd = 0.1; kd <= CONTACT_WRAP + 1e-9; kd += 0.1) {
+            hand.applyFinger(f, curl(kd), CONTACT_SPREAD);
+            if (fingerIn(own) > CONTACT_SINK) break;
+            wrap = kd;
+          }
+        }
+        hand.applyFinger(f, curl(wrap), CONTACT_SPREAD);
+      }
+      a.frame.updateMatrixWorld(true);
+    };
+    const handShape = (): THREE.Vector3[] => {
+      hand.apply({ ...REST_PALM, spread: CONTACT_SPREAD, curl: { ...REST_PALM.curl, thumb: THUMB_FLAT, index: FINGER_FLAT, middle: FINGER_FLAT, ring: FINGER_FLAT, little: FINGER_FLAT } });
+      a.frame.updateMatrixWorld(true);
+      const center = hand.palmCenter(new THREE.Vector3());
+      const toPalm = hand.palmFrame(new THREE.Quaternion()).invert();
+      return samples.filter((_, i) => i % 6 === 0).map((sample) => skinned(sample, new THREE.Vector3()).sub(center).applyQuaternion(toPalm));
+    };
+    const handIn = (deg: number, shape: THREE.Vector3[]): number => {
+      const y = u.clone().multiplyScalar(Math.cos(deg * DEG)).addScaledVector(v, Math.sin(deg * DEG));
+      const x = new THREE.Vector3().crossVectors(y, z).normalize();
+      let most = 0;
+      for (const o of shape) {
+        probe.copy(p).addScaledVector(n, CONTACT_REST).addScaledVector(x, o.x).addScaledVector(y, o.y).addScaledVector(z, o.z);
+        most = Math.max(most, skin.depth(probe).depth);
+      }
+      return most;
+    };
+    // The elbow's swing as clearing left it, about the shoulder-to-wrist line, in the avatar's frame.
+    const sh = ch.upperArm.getWorldPosition(new THREE.Vector3());
+    const el = ch.foreArm.getWorldPosition(new THREE.Vector3());
+    const wr = ch.hand.getWorldPosition(new THREE.Vector3());
+    const line = wr.clone().sub(sh).normalize();
+    const hint = el.clone().sub(sh);
+    hint.addScaledVector(line, -hint.dot(line)).normalize().applyQuaternion(a.frame.getWorldQuaternion(new THREE.Quaternion()).invert());
+    const holding = t >= r.at + r.attack - 1e-6;
+    const pick = (): THREE.Quaternion => {
+      const shape = handShape();
+      // Degrees from the nearest of `centers`.
+      const off = (deg: number, centers: number[]): number => Math.min(...centers.map((c0) => Math.abs(((deg - c0 + 540) % 360) - 180)));
+      const best = (centers?: number[]): { q: THREE.Quaternion; e: number; wrist: number } => {
+        let b: { q: THREE.Quaternion; e: number; wrist: number } | undefined;
+        for (let deg = 0; deg < 360; deg += 15) {
+          if (centers && off(deg, centers) > CONTACT_ALONG) continue;
+          const q = wantedFor(deg);
+          const wrist = wristExcess(a, s, q);
+          const e = wrist + Math.max(0, handIn(deg, shape)) * 1000;
+          if (!b || e < b.e) b = { q, e, wrist };
+        }
+        return b!;
+      };
+      if (!axis) return best().q;
+      if (k.layout === 'along') return best([0, 180]).q;
+      const across = best([90, 270]);
+      if (k.layout === 'across' || across.wrist <= 0) {
+        if (holding) k.layout = 'across';
+        return across.q;
+      }
+      const along = best([0, 180]);
+      const use = along.wrist < across.wrist ? along : across;
+      if (holding) k.layout = use === along ? 'along' : 'across';
+      return use.q;
+    };
+    let wanted = new THREE.Quaternion();
+    let picked = false;
+    const at = new THREE.Vector3();
+    const deepest = (): number => {
+      let most = 0;
+      for (const sample of samples) most = Math.max(most, skin.depth(skinned(sample, at)).depth);
+      return most;
+    };
+    const goal = new THREE.Vector3();
+    let short = 0;
+    // Lays the palm with its center `out` metres off the skin point; gives the deepest hand skin inside him.
+    const place = (out: number): number => {
+      goal.copy(p).addScaledVector(n, out);
+      for (let i = 0; i < EFFECTOR_STEPS; i += 1) {
+        solveArm(a, s, wr, { elbowHint: hint });
+        a.frame.updateMatrixWorld(true);
+        if (i === 0 && !picked) { wanted = pick(); picked = true; }
+        a.frame.updateMatrixWorld(true);
+        short = orientHand(a, s, wanted);
+        a.frame.updateMatrixWorld(true);
+        const err = goal.clone().sub(hand.palmCenter(at));
+        if (err.length() < 2e-4) break;
+        wr.add(err);
+      }
+      fitFingers();
+      return deepest();
+    };
+    // A hand skin point under his skin (the thumb, a finger that sinks even straight, the heel of a palm the wrist
+    // cannot lay flat) lifts the palm: the least lift in CONTACT_LIFTS that keeps the sink within CONTACT_SINK, or
+    // else the one with the least sink. The fingers fit again at each lift, so the sink does not fall steadily as the
+    // lift grows, and a search by halves can miss a low lift that works.
+    let sink = Infinity;
+    let lift = CONTACT_REST;
+    for (const mm of CONTACT_LIFTS) {
+      const d0 = place(mm / 1000);
+      if (d0 < sink - 1e-6) { sink = d0; lift = mm / 1000; }
+      if (d0 <= CONTACT_SINK) break;
+    }
+    sink = place(lift);
+    // Eased in by the contact's curve, from the lift's pose.
+    const after = bones.map((b) => b.quaternion.clone());
+    bones.forEach((b, i) => b.quaternion.copy(before[i]!).slerp(after[i]!, e));
+    a.frame.updateMatrixWorld(true);
+    const arrive = r.at + r.attack;
+    if (t >= arrive - 1e-6 && t <= arrive + r.hold + 1e-6) {
+      // Past the skin's nearby cells the depth is -Infinity: the gap is then the distance to the contact point.
+      const palm = hand.palmCenter(new THREE.Vector3());
+      const inside = skin.depth(palm).depth;
+      const gap = Number.isFinite(inside) ? Math.max(0, -inside) : palm.distanceTo(p);
+      // A second number beside the gap: the palm's own skin (the hand bone's samples) within 3 cm of the palm centre,
+      // to the nearest point of the target's skin. The brief's measure stays the palm-centre gap above.
+      let skinGap = Infinity;
+      for (const sample of samples) {
+        if (sample.bone !== ch.hand) continue;
+        const q = skinned(sample, at);
+        if (q.distanceTo(palm) > CONTACT_PALM_SKIN) continue;
+        const dq = skin.depth(q).depth;
+        if (Number.isFinite(dq)) skinGap = Math.min(skinGap, Math.max(0, -dq));
+      }
+      if (!Number.isFinite(skinGap)) skinGap = gap;
+      // The share of the hand's skin on the palm side (palm and fingers, the skin that faces his skin: the back of the
+      // hand is never on him) that lies on him: within CONTACT_NEAR of his skin, or in it.
+      let onIt = 0, facing = 0;
+      const sn = new THREE.Vector3();
+      for (const sample of samples) {
+        skinned(sample, at, sn);
+        if (sn.dot(n) > -CONTACT_FACING_SKIN) continue;
+        facing += 1;
+        if (skin.depth(at).depth >= -CONTACT_NEAR) onIt += 1;
+      }
+      const near = facing ? onIt / facing : 0;
+      k.frames += 1;
+      const deep = deepest();
+      k.gap = Math.max(k.gap, gap);
+      k.skinGap = Math.max(k.skinGap, skinGap);
+      k.near = Math.min(k.near, near);
+      k.sink = Math.max(k.sink, deep);
+      k.byFrame.push({ t, gap, skinGap, near, sink: deep, short });
+      k.short = Math.max(k.short, short);
+      // The target moved out of her reach during the hold (a step away): no wrist or palm fit can close that gap.
+      const far = ch.upperArm.getWorldPosition(new THREE.Vector3()).distanceTo(p);
+      const length = ch.upperArm.getWorldPosition(new THREE.Vector3()).distanceTo(ch.foreArm.getWorldPosition(new THREE.Vector3()))
+        + ch.foreArm.getWorldPosition(new THREE.Vector3()).distanceTo(ch.hand.getWorldPosition(new THREE.Vector3()))
+        + ch.hand.getWorldPosition(new THREE.Vector3()).distanceTo(palm);
+      if (far > length && !k.need) {
+        k.need = `out of reach at ${t.toFixed(2)} s: the point on ${d.on} is ${(far * 100).toFixed(0)} cm from the shoulder and the arm is ${(length * 100).toFixed(0)} cm to the palm; move the contact to a time when ${d.on.slice(0, d.on.indexOf('.'))} is nearer, or bring the performers closer`;
+      }
+      if (short > CONTACT_SHORT && !k.need) {
+        const over = wristNeed(a, s, wanted);
+        k.need = `not possible at this angle: a flat palm on ${d.on} needs ${over.length ? over.join(', ') : 'more turn than the wrist and forearm give together'} (limits: roll ${WRIST_LIMITS.roll}°, flex ${WRIST_LIMITS.flex}°, extend ${WRIST_LIMITS.extend}°, radial ${WRIST_LIMITS.radial}°, ulnar ${WRIST_LIMITS.ulnar}°); nearest pose: the palm ${short.toFixed(0)}° from flat at ${t.toFixed(2)} s`;
+      }
+    }
+  }
+}
+
 function clearArms(cast: Cast[], c: Cast, t: number): void {
   const a = c.a;
   a.frame.updateMatrixWorld(true);
@@ -1092,13 +1684,29 @@ function gripOf(performer: string, side: Side, t: number): { weight: number; pro
   return best;
 }
 
+/**
+ * An object's grip: its own, or (for a grip contact) the one found on its surface the first time it is needed (when
+ * its take begins), facing the shoulder of that hand then, and kept for the rest of the take.
+ */
+function propGrip(prop: Prop): NonNullable<Prop['grip']> {
+  if (!prop.grip) {
+    const arm = stage.gripFrom.get(prop.id);
+    if (!arm) throw new Error(`object ${prop.id} has no grip`);
+    const inv = prop.quaternion.clone().invert();
+    const center = prop.bounds.getCenter(new THREE.Vector3());
+    const toward = arm.getWorldPosition(new THREE.Vector3()).sub(propWorld(prop, center)).applyQuaternion(inv).normalize();
+    prop.grip = surfaceGrip(prop, toward, new THREE.Vector3(0, 1, 0).applyQuaternion(inv));
+  }
+  return prop.grip;
+}
+
 /** Where a take's hand goes (the grip, where the object rests when the take begins) and the grip's axis there. */
 function takeGoal(r: Resolved): { point: THREE.Vector3; axis?: THREE.Vector3 } {
   let g = stage.goals.get(r.direction);
   if (!g) {
     const d = r.direction as Extract<Direction, { kind: 'take' }>;
     const prop = stage.props.get(d.object)!.prop;
-    g = { point: propWorld(prop, prop.grip!.center), axis: prop.grip!.axis.clone().applyQuaternion(prop.quaternion) };
+    g = { point: propWorld(prop, propGrip(prop).center), axis: propGrip(prop).axis.clone().applyQuaternion(prop.quaternion) };
     stage.goals.set(r.direction, g);
   }
   return g;
@@ -1143,7 +1751,7 @@ function poseInHand(prop: Prop, handPosition: THREE.Vector3, handQuaternion: THR
   const rigidP = new THREE.Vector3();
   const rigidQ = new THREE.Quaternion();
   m.decompose(rigidP, rigidQ, new THREE.Vector3());
-  const grip = prop.grip!;
+  const grip = propGrip(prop);
   const pivot = grip.center.clone().applyQuaternion(rigidQ).add(rigidP);
   const quaternion = hangAbout(rigidQ, grip.axis);
   return { position: pivot.sub(grip.center.clone().applyQuaternion(quaternion)), quaternion };
@@ -1170,7 +1778,7 @@ function moveHeld(cast: Cast[], c: Cast, t: number): void {
       if (run.released) continue;
       const hand = c.a.arms[h.side].hand;
       const rig = c.a.hands[h.side];
-      const grip = st.prop.grip!;
+      const grip = propGrip(st.prop);
       if (!run.offset) {
         if (!h.take) seat(c, h.side, st.prop);
         else if (rig) {
@@ -1207,7 +1815,7 @@ function moveHeld(cast: Cast[], c: Cast, t: number): void {
 /** Seats an object held from the first frame: its grip axis across the palm, turned about it to stand as upright as it can (front forward), the grip in the fist. */
 function seat(c: Cast, side: Side, prop: Prop): void {
   const rig = c.a.hands[side];
-  const grip = prop.grip!;
+  const grip = propGrip(prop);
   const palm = rig ? rig.palmFrame(new THREE.Quaternion()) : c.a.arms[side].hand.getWorldQuaternion(new THREE.Quaternion());
   const across = new THREE.Vector3(1, 0, 0).applyQuaternion(palm);
   const up = new THREE.Vector3(0, 1, 0);
@@ -1462,9 +2070,9 @@ function turnHand(cast: Cast[], c: Cast, s: Side, turns: readonly { r: Resolved;
     a.frame.updateMatrixWorld(true);
     const Hc = hand.getWorldQuaternion(new THREE.Quaternion());
     let wanted: THREE.Quaternion | undefined;
-    if (d.kind === 'take' && rig) {
+    if ((d.kind === 'take' || (d.kind === 'contact' && d.fit === 'grip')) && rig) {
       const across = new THREE.Vector3(1, 0, 0).applyQuaternion(rig.palmFrame(new THREE.Quaternion()));
-      const g = takeGoal(r).axis!.clone();
+      const g = d.kind === 'take' ? takeGoal(r).axis!.clone() : handleGrip(d).axis;
       // Until the take arrives, the grip axis takes whichever way round is nearer: the hand may come from an earlier
       // direction that turned it far from the grip (a palm-down reach to an oven door). From its arrival it keeps the
       // sign it had there (per arm): a hand that turns on past 90° while the take settles (palm in, then up) would
@@ -1898,7 +2506,7 @@ function solveFrame(cast: Cast[], c: Cast, t: number, dt: number, life: boolean,
     const takeover = new Map<Resolved, { q: number; to: number }>();
     for (const r of c.dirs) {
       const d = r.direction;
-      if ((d.kind !== 'reach' && d.kind !== 'take' && d.kind !== 'put') || d.side !== s) continue;
+      if ((d.kind !== 'reach' && d.kind !== 'take' && d.kind !== 'put' && d.kind !== 'contact') || handSideOf(d) !== s) continue;
       let earlier: Resolved | undefined;
       let most = 0;
       for (const p of before) { const h = handEnv(p, r.at, flat); if (h > most) { most = h; earlier = p; } }
@@ -1914,7 +2522,7 @@ function solveFrame(cast: Cast[], c: Cast, t: number, dt: number, life: boolean,
     before.length = 0;
     for (const r of c.dirs) {
       const d = r.direction;
-      if ((d.kind !== 'reach' && d.kind !== 'take' && d.kind !== 'put' && d.kind !== 'aim') || d.side !== s) continue;
+      if ((d.kind !== 'reach' && d.kind !== 'take' && d.kind !== 'put' && d.kind !== 'aim' && d.kind !== 'contact') || handSideOf(d) !== s) continue;
       const held = d.kind === 'aim' ? 0 : before.reduce((most, p) => Math.max(most, handEnv(p, r.at, flat)), 0);
       if (d.kind !== 'aim') before.push(r);
       const e = handEnv(r, t, flat);
@@ -1928,12 +2536,28 @@ function solveFrame(cast: Cast[], c: Cast, t: number, dt: number, life: boolean,
       const shoulder = a.arms[s].upperArm.getWorldPosition(new THREE.Vector3());
       let g: THREE.Vector3;
       let target: THREE.Vector3;
-      let palmKind = d.kind === 'put' ? 'in' : d.palm ?? (d.kind === 'take' ? 'in' : 'toward');
-      if (d.kind === 'reach') {
-        target = pointOf(cast, c.spec, d.at);
-        g = target.clone().addScaledVector(target.clone().sub(shoulder).normalize(), -d.stopShort);
+      let palmKind = d.kind === 'put' || d.kind === 'contact' ? 'in' : d.palm ?? (d.kind === 'take' ? 'in' : 'toward');
+      let onto: THREE.Vector3 | undefined;
+      if (d.kind === 'contact' && d.fit === 'grip') {
+        // A fist round a handle anchor, which moves with its object's change (a hand on an oven door's handle).
+        const hg = handleGrip(d);
+        target = hg.point;
+        g = target.clone();
+        effector = (out) => (a.hands[s] ? a.hands[s]!.fistPoint(hg.radius, out) : a.arms[s].hand.getWorldPosition(out));
+        turns.push({ r, e });
+      } else if (d.kind === 'reach' || d.kind === 'contact') {
+        if (d.kind === 'contact') {
+          // Onto the skin point, the palm against the skin's normal; `fitContacts` lays it flat after clearing.
+          const k = contactSurface(cast, c, r);
+          target = k.p;
+          g = k.p.clone().addScaledVector(k.n, CONTACT_REST);
+          onto = k.n.clone().negate();
+        } else {
+          target = pointOf(cast, c.spec, d.at);
+          g = target.clone().addScaledVector(target.clone().sub(shoulder).normalize(), -d.stopShort);
+        }
         // A hand held out does not stand still: once it arrives it drifts a little, slowly, as a held arm does.
-        if (life && !flat) {
+        if (life && !flat && d.kind === 'reach') {
           const k = smootherStep(clamp01((t - r.at - r.attack) / HOLD_DRIFT.ease));
           if (k > 0) {
             const ph = c.seed * 1.7 + (s === 'left' ? 2.1 : 0);
@@ -1956,7 +2580,7 @@ function solveFrame(cast: Cast[], c: Cast, t: number, dt: number, life: boolean,
       } else if (d.kind === 'take') {
         target = takeGoal(r).point;
         g = target.clone();
-        const radius = stage.props.get(d.object)!.prop.grip!.radius;
+        const radius = propGrip(stage.props.get(d.object)!.prop).radius;
         effector = (out) => (a.hands[s] ? a.hands[s]!.fistPoint(radius, out) : a.arms[s].hand.getWorldPosition(out));
         turns.push({ r, e: e * (1 - (held === 0 ? over?.q ?? 0 : 0)) });
       } else {
@@ -1973,7 +2597,7 @@ function solveFrame(cast: Cast[], c: Cast, t: number, dt: number, life: boolean,
       }
       const up = bodyUp(a);
       const towards = target.clone().sub(shoulder).normalize();
-      const p = d.kind === 'reach' && d.palmAt ? pointOf(cast, c.spec, d.palmAt).sub(target).normalize() : palmKind === 'up' ? up : palmKind === 'down' ? up.clone().negate() : palmKind === 'in' ? new THREE.Vector3(s === 'left' ? -1 : 1, 0, 0).applyQuaternion(bodyQ) : towards;
+      const p = onto ? onto : d.kind === 'reach' && d.palmAt ? pointOf(cast, c.spec, d.palmAt).sub(target).normalize() : palmKind === 'up' ? up : palmKind === 'down' ? up.clone().negate() : palmKind === 'in' ? new THREE.Vector3(s === 'left' ? -1 : 1, 0, 0).applyQuaternion(bodyQ) : towards;
       const lead = held > 0 && over ? over.q : undefined;
       if (leading) {
         // Before the later starts: only its palm, by the takeover's progress. The hand still meets the earlier's goal
@@ -2121,12 +2745,12 @@ function solveFrame(cast: Cast[], c: Cast, t: number, dt: number, life: boolean,
   for (const s of SIDES) {
     const hand = a.hands[s];
     if (!hand) continue;
-    const reachW = Math.max(0, ...c.dirs.filter((r) => (r.direction.kind === 'reach' || r.direction.kind === 'take' || r.direction.kind === 'put') && r.direction.side === s).map((r) => handEnv(r, t, false)));
+    const reachW = Math.max(0, ...c.dirs.filter((r) => (r.direction.kind === 'reach' || r.direction.kind === 'take' || r.direction.kind === 'put' || r.direction.kind === 'contact') && handSideOf(r.direction) === s).map((r) => handEnv(r, t, false)));
     let pose: HandPose = blendPose(HAND_SHAPES.relaxed, HAND_SHAPES.reach, clamp01(reachW) * 0.8);
     // Closed round what it holds: tighter round a thin handle, looser round a thick one.
     const held = gripOf(c.spec.id, s, t);
     if (held) {
-      const k = Math.min(1.3, Math.max(0.6, 1 + (0.015 - held.prop.grip!.radius) * 12));
+      const k = Math.min(1.3, Math.max(0.6, 1 + (0.015 - propGrip(held.prop).radius) * 12));
       const grip = { curl: Object.fromEntries(FINGERS.map((f) => [f, Math.min(1, HAND_SHAPES.grip.curl[f] * k)])) as Record<FingerName, number>, spread: HAND_SHAPES.grip.spread };
       pose = blendPose(pose, grip, held.weight);
     }
@@ -2140,6 +2764,17 @@ function solveFrame(cast: Cast[], c: Cast, t: number, dt: number, life: boolean,
         curl[finger] = lerp(curl[finger], target.curl[finger], e);
       }
       pose = { curl, spread: lerp(pose.spread, target.spread, env(r, t, false)) };
+    }
+    // A palm at rest on a surface is flat.
+    for (const r of c.dirs) {
+      const d = r.direction;
+      if (d.kind !== 'contact' || contactSide(d) !== s) continue;
+      if (d.fit === 'grip') {
+        // Closed round the handle, as a fist round a held object of that radius.
+        const k = Math.min(1.3, Math.max(0.6, 1 + (0.015 - handleGrip(d).radius) * 12));
+        const grip = { curl: Object.fromEntries(FINGERS.map((f) => [f, Math.min(1, HAND_SHAPES.grip.curl[f] * k)])) as Record<FingerName, number>, spread: HAND_SHAPES.grip.spread };
+        pose = blendPose(pose, grip, clamp01(handEnv(r, t, false)));
+      } else pose = blendPose(pose, REST_PALM, clamp01(handEnv(r, t, false)));
     }
     // Gestures shape the hand: open for a shrug or a wave, flat on the chest, fingertips rubbing (the wrist rolling a little with them).
     let rubRoll = 0;
@@ -2184,7 +2819,9 @@ function solveFrame(cast: Cast[], c: Cast, t: number, dt: number, life: boolean,
   a.frame.updateMatrixWorld(true);
   moveHeld(cast, c, t);
   clearArms(cast, c, t);
+  fitContacts(cast, c, t);
   fitGrip(c, t, posed);
+  meterHandleGrips(c, t);
   moveWorn(c);
 
   // 9. Face: expressions summed, life's face under them, then blinks (always, and on a big look shift), then gaze.
@@ -2317,20 +2954,23 @@ function leanFor(cast: Cast[], c: Cast, t: number, hipsLocal: THREE.Vector3): { 
   let best: { dir: THREE.Vector3; need: number; r: Resolved; e: number } | undefined;
   for (const r of c.dirs) {
     const d = r.direction;
-    if (d.kind !== 'reach' && d.kind !== 'take' && d.kind !== 'put') continue;
+    if (d.kind !== 'reach' && d.kind !== 'take' && d.kind !== 'put' && d.kind !== 'contact') continue;
+    const side = handSideOf(d)!;
     // A take or put leans only to get the hand there: once it arrives, the object moves with the hand (or stays put), so the lean eases out.
     const arrive = r.at + r.attack;
-    const after = d.kind === 'reach' || t <= arrive ? 1 : 1 - smootherStep(Math.min(1, (t - arrive) / LEAN_LET_GO));
+    const after = d.kind === 'reach' || d.kind === 'contact' || t <= arrive ? 1 : 1 - smootherStep(Math.min(1, (t - arrive) / LEAN_LET_GO));
     const e = clamp01(handEnv(r, t, false)) * after;
     if (e === 0) continue;
-    const shoulder = toWorld(a, a.bind.get(`${d.side}UpperArm`)!.rootPosition.clone().add(hipsLocal));
+    const shoulder = toWorld(a, a.bind.get(`${side}UpperArm`)!.rootPosition.clone().add(hipsLocal));
     let goal: THREE.Vector3;
-    if (d.kind === 'reach') {
+    if (d.kind === 'contact' && d.fit === 'grip') goal = handleGrip(d).point;
+    else if (d.kind === 'contact') { const k = contactSurface(cast, c, r); goal = k.p.addScaledVector(k.n, CONTACT_REST); }
+    else if (d.kind === 'reach') {
       const target = pointOf(cast, c.spec, d.at);
       goal = target.clone().addScaledVector(target.clone().sub(shoulder).normalize(), -d.stopShort);
     } else if (d.kind === 'take') goal = takeGoal(r).point.clone();
-    else goal = putGoal(cast, c, r).point.clone().add(new THREE.Vector3(0, stage.props.get(d.object)!.prop.grip!.center.y, 0));
-    const arm = a.arms[d.side];
+    else goal = putGoal(cast, c, r).point.clone().add(new THREE.Vector3(0, propGrip(stage.props.get(d.object)!.prop).center.y, 0));
+    const arm = a.arms[side];
     const over = goal.distanceTo(shoulder) - (COMFORT_REACH * (arm.upperLength + arm.lowerLength) + PALM_OFFSET);
     if (over <= 0) { if (e > 0.9 && !c.shortfall.has(r)) c.shortfall.set(r, 0); continue; }
     const dir = goal.clone().sub(shoulder).setY(0);
