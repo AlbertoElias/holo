@@ -216,6 +216,12 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
   - By hand: 1 of 4 conversions of the pipeline spec's take failed with the budget message after about 5 s of CPU
     (`time`: 4.88 s user). A take with the earlier avatar failed the same way, so the take is not the cause.
   - So the fault is not only in the audio case, and the ffmpeg child is not the only suspect.
+- **Seen again:** 2026-12-07, on AC power, at a load of 6 to 15, with no other `verify:pr` in progress.
+  - A full `verify:pr --full --no-cache` alone on `infra/port-leases` (f9fdfa4e) failed in the pipeline step:
+    `e2e/place-capture.pipeline.spec.ts:617` got `usdzStatus` "failed".
+  - That spec file alone, `--repeat-each=3`, failed the same test once in 3. With `DEBUG=pw:webserver`, the API log
+    shows `glb_to_usdz.py` exit 1, stdout "Successfully converted …", stderr the 100-second CPU budget message.
+  - This bug blocks the verify-slots acceptance runs (criterion 1: three paired full runs that pass).
 
 ### B-085 — Deep zoom: the camera mode is "follow", not "free", when the wheel stops (hosted 3 times; reproduces in CI emulation)
 

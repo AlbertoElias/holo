@@ -268,6 +268,18 @@ lock of the main checkout, with `VERIFY_PR_LOCK_PORT=39600`.
   `uptime` read before it. Its record includes the `pmset -g log` lines for
   its time span, to show that no sleep occurred.
 
+**Third attempt (2026-12-07, stopped at the run alone).** The Mac was on AC
+power, under `caffeinate -i -s`; the run started at 21:56 at a load of 6, with
+no other `verify:pr` in progress. The run alone failed after 981 s in the
+pipeline step: `place-capture.pipeline.spec.ts:617` got `usdzStatus` "failed".
+A rerun of that spec file alone (`--repeat-each=3`, with the API log kept by
+`DEBUG=pw:webserver`) failed the same test once in 3. The API log shows
+`glb_to_usdz.py` exit 1 with "Quick Look conversion used more than its
+100-second CPU budget" after the line "Successfully converted …": this is
+B-070 in `main`'s USDZ converter. It fails a run alone, so the slot code is not
+its cause, and while it stays open a full run fails at random. Logs:
+`output/accept/alone/`, `output/accept/debug/place-capture.log`.
+
 ## Acceptance criteria
 
 - [ ] Two full `verify:pr --no-cache` runs from two worktrees, started
