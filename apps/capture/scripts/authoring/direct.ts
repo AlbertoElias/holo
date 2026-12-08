@@ -83,6 +83,12 @@ export async function loadSheet(sheetFile: string, avatarOverride?: string, cach
   if (problems.length) throw new Error(`${basename(sheetFile)}:\n  ${problems.join('\n  ')}`);
   const avatars = new Map<string, LoadedAvatar>();
   for (const p of sheet.performers) avatars.set(p.id, await loadCached(p.id, await resolveAvatar(p.avatar, avatarOverride ? join(process.cwd(), 'x') : sheetFile, p.look), cache));
+  // A house performer also loads its collision avatar: the same look without the jumper's cuff, which the solver
+  // keeps the arms out of while the take shows the cuff (B-101).
+  for (const p of sheet.performers) {
+    const finish = houseFinish(p.avatar);
+    if (finish) (avatars.get(p.id) as LoadedAvatar & { collide?: LoadedAvatar }).collide = await loadCached(`${p.id}#collide`, await dressedFile(p.look ? parseLook(p.look) : await defaultLook(), finish, 'collide'), cache);
+  }
   const sources = await loadSources(sheet.objects ?? {}, sheetFile, join(OUTPUT, 'objects'));
   return { sheet, avatars, sources };
 }
