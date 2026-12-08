@@ -262,7 +262,7 @@ lock of the main checkout, with `VERIFY_PR_LOCK_PORT=39600`.
 - The slot and port code had no part in these failures, so no code fix in
   this feature's scope follows from them.
 - Two defects outside this scope stay open: the pipeline suite needs the
-  internet (B-116), and `verify:pr` does not see that the machine slept during
+  internet (B-117), and `verify:pr` does not see that the machine slept during
   a step (a known limit below).
 - Each acceptance run below starts on AC power, under `caffeinate -dims`, with
   `uptime` read before it. Its record includes the `pmset -g log` lines for
@@ -276,8 +276,9 @@ A rerun of that spec file alone (`--repeat-each=3`, with the API log kept by
 `DEBUG=pw:webserver`) failed the same test once in 3. The API log shows
 `glb_to_usdz.py` exit 1 with "Quick Look conversion used more than its
 100-second CPU budget" after the line "Successfully converted …": this is
-B-070 in `main`'s USDZ converter. It fails a run alone, so the slot code is not
-its cause, and while it stays open a full run fails at random. Logs:
+B-070 in `main`'s USDZ converter. It failed a run alone, so the slot code was
+not its cause. B-070 is fixed on `main` (merge `36651cb41dc1`), and this branch
+has that merge; the acceptance runs below start after it. Logs:
 `output/accept/alone/`, `output/accept/debug/place-capture.log`.
 
 ## Acceptance criteria
@@ -400,7 +401,7 @@ No other vendor had quota, so two Claude lenses ran in fresh contexts.
 - `verify:pr` does not see a system sleep. When the Mac sleeps during a step,
   the step's timeouts expire at the wake, and the run fails with test
   timeouts that look like load. Read `pmset -g log` before you blame load.
-- The pipeline suite needs the internet (B-116). Without a network it fails
+- The pipeline suite needs the internet (B-117). Without a network it fails
   with `net::ERR_INTERNET_DISCONNECTED`, alone or beside another run.
 
 ## Physical-device limits

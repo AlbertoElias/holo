@@ -3,6 +3,49 @@
 Closed entries moved from `BUGS.md` so the live tracker stays scannable.
 `BUGS.md` remains the authority for open, verified defects.
 
+### B-070 — Quick Look check: CPU budget fires after a successful conversion
+
+- **Area:** apps/viewer-api/tools (`glb_to_usdz.py` budget timer and CLI exit)
+- **Severity:** P2 (macOS only: the check before USDZ-tool changes, and the pipeline specs, failed sound changes)
+- **Observed:** 2026-11-18 (2 runs of `check_usdz_tools.sh`), 2026-11-26 (2 of 4 `verify:pr` runs, 1 of 4 conversions
+  by hand) and 2026-12-07 (`place-capture.pipeline.spec.ts:617`, 1 of 3 runs and one full `verify:pr`). Each log has
+  "Successfully converted …", then "Quick Look conversion used more than its 100-second CPU budget", after about 5 s
+  of CPU. Any Mac, loaded or not; the rate changed from about 1 in 3 to 0 in 70 with the machine's state.
+- **Cause (measured 2026-12-07, macOS 27.2.1, M1 Max):** the macOS kernel sends false `SIGPROF` signals to a process
+  with more than one thread when it arms or clears `ITIMER_PROF`, also after the clear returns. The converter's
+  handler failed the conversion on each `SIGPROF`. It has 13 OS threads when it clears the timer after "Successfully
+  converted", so the false signal came in the `finally` block. After the handler went back to the default action, a
+  false signal killed the process (exit 155).
+  - `race.py` (8 busy threads; arm 100 s, spend 1 ms, clear): 16 false signals in 20,000 cycles, at most 0.042 s of
+    CPU after the arm. 0 with no worker threads, 0 with no timer armed. 3 in 15,000 came in the 1 ms after the clear.
+  - Linux (`node:24-bookworm`, linux/amd64): 0 in 20,000 cycles with and without workers. Production does not get them.
+  - Not the cause: child processes (the timer counted 0.001 s while a child spent 3 s), CPU time that goes back
+    (none in 15 million reads), or a timer that counts too fast (0.02 to 0.07 s less than `getrusage` in 30 runs).
+  - At exit, CPython sets each signal with a Python handler back to the default action before it unloads numpy and
+    USD. A child that sent `SIGPROF` in a loop killed a process at that point in 20 of 20 runs, and in 0 of 20 with
+    `os._exit`.
+  - Probe scripts and results: the ignored `output/b070/` of the fix worktree (not kept).
+- **Fix:** a `SIGPROF` only makes the handler read the process's own CPU time since the arm (`getrusage`, all
+  threads, not children, as `ITIMER_PROF` counts). It fails the conversion when that time reaches the budget, and
+  otherwise sets the timer again for what is left (at least 0.01 s). After the conversion the handler does nothing,
+  and it stays installed unless the caller had its own. The CLI flushes stdout and stderr and ends with `os._exit`,
+  so finalization cannot set the default action back. The budget (100 s), the wall limit (900 s), both messages
+  and the ffmpeg process-group kill do not change.
+- **Proof (macOS unless noted):**
+  - The real `convert_glb_to_usdz` timers, 1 ms body, 8 busy threads: old 22 false budget errors in 45,000 calls;
+    new 0 in 40,000, exit 0, nothing on stderr.
+  - The CLI on the walk take, `SIGPROF` sent in a tight loop from 2 s after start: old fails at 2 s with the budget
+    message and exits 155 (3 of 3); with only the handler fix, the USDZ is written and the process exits 155 at
+    finalization (3 of 3); fixed, exit 0 with the same USDZ contents (3 of 3; same members and CRCs as old
+    without signals).
+  - A real over-budget conversion (budget set to 2 s in the test process only): fails at 2.006 s of CPU with the
+    budget message and no USDZ, also with a false `SIGPROF` every 0.2 s. On Linux (the API image's base, amd64):
+    old 2.105 s, new 2.028 s; with the 100 s budget both convert.
+  - `check_usdz_tools.sh` on the walk take: 15 of 15 passed (7 cases each; runs 1–8 started before the exit change),
+    none SKIPPED, no budget message. `place-capture.pipeline.spec.ts:617`
+    (`--repeat-each=15`, before the exit change): 15 of 15 passed. `verify:pr`: passed (pipeline and usdz-tools steps ran).
+  - A real scene that spends more than 100 s of CPU was not run.
+
 ### B-114 — CI: packages.microsoft.com answers 403 and the Playwright browser install fails
 
 - **Area:** CI (`scripts/ci-apt.sh`, called by `.github/actions/setup`)

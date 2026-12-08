@@ -7,7 +7,7 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
 
 ## Open
 
-### B-116 — Pipeline e2e needs the internet: no network fails it with `net::ERR_INTERNET_DISCONNECTED`
+### B-117 — Pipeline e2e needs the internet: no network fails it with `net::ERR_INTERNET_DISCONNECTED`
 
 - **Area:** apps/viewer-web (pipeline e2e suite; `e2e/bootstrap.ts` fails a page on console errors)
 - **Severity:** P3 (test flake; no product effect)
@@ -197,32 +197,6 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
 - **Expected:** the failed post releases the grant before the retry, every run.
 - **Reproduction:** not reproduced in isolation (3 of 3 pass with `npx vitest run test/post-grant.test.ts`); seen once in the full `test:unit:all` under machine load. Try `CI_EMULATE_LOAD=2 scripts/ci-emulate.sh` with `--repeat-each`.
 
-### B-070 — Quick Look check: CPU budget fires after a successful conversion
-
-- **Area:** apps/viewer-api/tools (`glb_to_usdz.py` budget timer, `check_usdz_tools.sh`)
-- **Severity:** P2 (the check is the gate before USDZ-tool changes deploy; a false failure blocks a sound change)
-- **Observed:** 2026-11-18, twice on macOS. Both on the watering take, case `animated-ancestor-and-face`: the slice 1f verifier's run, and a slice 1g run.
-- **Evidence:**
-  - The conversion log prints "Successfully converted …", then "Quick Look conversion used more than its 100-second CPU budget".
-  - The whole four-case check, inspections included, used 94.6 s of user CPU (`time -p`), so no single conversion can have spent 100 s of its own.
-  - Converting the same case file alone takes 3.6 s of CPU.
-  - Other runs of the same file pass all four cases.
-- **Expected:** the CPU budget (`ITIMER_PROF`) fires only when the conversion itself spends 100 s of CPU.
-- **Reproduction:** `bash apps/viewer-api/tools/check_usdz_tools.sh <watering.glb> <out>` on a loaded Mac. It is intermittent (about 1 run in 3 so far). The case with audio is the one that fails, so the ffmpeg child or its teardown is a suspect.
-- **Seen again:** 2026-11-26, in 2 of 4 `verify:pr` runs on `bug/face-avatar-faults` (macOS, loaded, on battery).
-  - In the pipeline step: `e2e/capture-to-viewer.pipeline.spec.ts:20` got `usdzStatus` "failed" from the API.
-  - In `usdz-tools`: case `silent-animated-ancestor-and-face`, which has no audio. Its conversion log has
-    "Successfully converted …", then the budget message.
-  - By hand: 1 of 4 conversions of the pipeline spec's take failed with the budget message after about 5 s of CPU
-    (`time`: 4.88 s user). A take with the earlier avatar failed the same way, so the take is not the cause.
-  - So the fault is not only in the audio case, and the ffmpeg child is not the only suspect.
-- **Seen again:** 2026-12-07, on AC power, at a load of 6 to 15, with no other `verify:pr` in progress.
-  - A full `verify:pr --full --no-cache` alone on `infra/port-leases` (f9fdfa4e) failed in the pipeline step:
-    `e2e/place-capture.pipeline.spec.ts:617` got `usdzStatus` "failed".
-  - That spec file alone, `--repeat-each=3`, failed the same test once in 3. With `DEBUG=pw:webserver`, the API log
-    shows `glb_to_usdz.py` exit 1, stdout "Successfully converted …", stderr the 100-second CPU budget message.
-  - This bug blocks the verify-slots acceptance runs (criterion 1: three paired full runs that pass).
-
 ### B-085 — Deep zoom: the camera mode is "follow", not "free", when the wheel stops (hosted 3 times; reproduces in CI emulation)
 
 - **Area:** apps/viewer-web (`e2e/deep-zoom.spec.ts`, portal wheel gesture)
@@ -283,11 +257,48 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
   - the ring at the jumper's own sleeve end (no `sleeveEnd` plane): only stone-sD moves, smooth.me 11 % (pin 19),
     and arms.prop.me 20 mm (pin 15) with the skin kept under the cuff. Without the kept skin, and without the hem,
     smooth.me stays at 11 %.
+- **Tried (2026-11-27, `bug/sleeve-end`, route (c), not merged):** the take shows the cuff avatar, and the solver
+  collides with a cuff-free copy (`HOLOIM_COLLIDE_DIR`, a folder with the `main` wardrobes and `house-base.glb`). The
+  arm meters still read the shown avatar. The collision meshes take the shown skeleton, `bindMatrix`,
+  `bindMatrixInverse` and `matrixWorld` (`solveOnce` in `lib/direct.ts`). A first wiring kept the collision mesh's own
+  `bindMatrixInverse`. In attached bind mode three.js recomputes it only on the shown mesh, so each sample moved
+  about 1.3 m when the solver placed the performer (baker reach.open 731 mm, turn.b 6476 °/s), also with two equal
+  avatars. With the shared matrices the samples agree to 0.0 mm on each frame. Results (`solver-regression.ts`, all
+  7 cases, no pin changed): the control (both avatars from `main`) and the route (cuff shown) both have every case at
+  or under its pins. Without the collision avatar the cuff fails baker arms.prop.b 28 mm (pin 25).
+- **Landing (2026-11-27, `bug/sleeve-end`, not merged):** the cuff build is the shipped
+  `assets/house-base/wardrobe-*.glb` and `public/gltf/models/house-base.glb`. `house-base.ts --collide` makes the
+  collision set, `assets/house-base/collide/wardrobe-*.glb` (the same params without `garments.top.cuff`; the
+  builds are byte-identical to `main`'s wardrobes). A house performer loads its collision avatar by default
+  (`loadSheet` in `direct.ts`, `dressedFile(..., 'collide')`); no variable is left. The solver regression has every
+  case at or under its pins. Against `main`'s avatars, baker, crouch-v43, goodbye-v35, pinch-v14 and slip-sO give
+  the same rows.
 - **Next fix:** decide which surface the arm samples take. If the solver and the arm checks should see the body and
   not the clothes, `bindVertices` takes the `Body` mesh only; the cuff then moves no number, but the pins move once
   for every case (a re-pin that waits for the owner). Otherwise accept stone-sD smooth.me 11 % in the stone re-pin
   that already waits for the owner. The render tool and the before/after crops are in the shared notes
   (`b101-cuff/`).
+
+### B-116 — Authoring: a taken object jumps when the arm clears the torso at the take
+
+- **Area:** apps/capture (`scripts/authoring/lib/direct.ts`: `moveHeld`, `clearArms`, `swivelClear`)
+- **Severity:** P2 (a visible glitch in a piece; the owner saw it in the stone final)
+- **Observed:** 2026-11-27, in `output/final/stone/stone-final.mp4`: the stone jumps at 4.40 s, when the left hand
+  takes it. `jump.props` 3.86 m/s at 4.40 s on the merged state (bar 2 m/s).
+- **Cause:** before the take, the left forearm is about 4 cm in the torso on each frame. `moveHeld` fixed the
+  take's offset before `clearArms`. Each clearing move (`keepingTwist` and `solveArm`) then turned the hand about
+  53° in the world, and the stone, about 17 cm from the wrist, swung 14 cm with it.
+- **Expected:** the object stays where the fist closes on it.
+- **Reproduction:** `make.ts` on the stone sheet before the fix (`output/final/stone2/stone.json` in the sleeve-end worktree);
+  read `jump.props` and `grip.find`.
+- **Fix (sheet only, `bug/sleeve-end`):** the solver does not change. The stone final sheet
+  (`output/final/stone3/stone.json`) sets the table, the box, the stone and the lid 12 cm more forward, so that
+  the forearm stays out of the torso before the take, and slows the look-at-it reach (attack 1.0 s). Result:
+  `jump.props` 1.42 m/s at 4.40 s, `arms.body` 1.4 cm. Two solver changes also remove the jump, but each makes
+  pinned regression rows worse, so they wait for the owner. (A) Fix the take's offset after the clearing:
+  baker `grip.take` 15.7 mm (pin 0.3), goodbye `grip.h-bag` 38.4 mm (pin 0.4), stone-sD `grip.find` 4.1 mm
+  (pin 0.3). (B) Keep the hand's world turn for 0.2 s after the take, then fade it over 0.7 s: baker
+  `arms.held` 95.2 mm (pin 80.5), stone-sE `arms.body` 30 mm (pin 20), `jump.me` 5.1 m/s (pin 4.85).
 
 ### B-115 — VR spatial audio check: the bell is not louder in the right ear (seen once under load)
 
