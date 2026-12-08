@@ -591,6 +591,10 @@ async function make(sheetFile: string, quick: boolean): Promise<boolean> {
     }
   }
 
+  // The palm's skin on what it holds (the contact's skinGap, for a held object): a note, not a bar.
+  for (const g of built.take.objects.heldGaps ?? []) await writeFile(join(dir, `held-gap.${g.side}.${g.object}.json`), `${JSON.stringify(g.byFrame ?? [])}\n`);
+  for (const g of built.take.objects.heldGaps ?? []) notes.push(`held.skinGap ${g.side} on ${g.object}: worst ${(g.skinGap * 1000).toFixed(1)} mm at ${g.t.toFixed(2)} s over ${g.frames} frames`);
+
   // Two performers do not go into each other (B-094): skin, head, arms and what they hold.
   for (const pr of built.take.pairs) {
     const P = PAIR_LIMITS;

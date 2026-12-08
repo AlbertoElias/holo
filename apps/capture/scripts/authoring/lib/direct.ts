@@ -72,6 +72,8 @@ const LEAN_SHARE: ReadonlyArray<readonly [VrmHumanoidBone, number]> = [['spine',
 const GRIP_CLOSE = 0.2;
 /** How far a finger may rest into what it holds (skin presses a little), metres, and the finger's radius as the arm meter takes it. */
 const GRIP_REST = 0.002;
+/** How far the thumb may open (its curl, below straight) to rest on a held object, as the fit closes it. */
+const THUMB_OPEN = -0.6;
 const GRIP_OPEN = 0.25;
 /** A put's object settles from where the hand let it go to upright on its place over this long. */
 const PUT_SETTLE = 0.2;
@@ -223,6 +225,8 @@ export interface ObjectReport {
   readonly aims: { beat: string; object: string; side: Side; residual: number }[];
   /** Each contact over its hold: the gap at the palm's center and the deepest hand skin in the target, metres (trial). */
   readonly contacts: ContactRow[];
+  /** Each held object's skin gap while the hand holds it: the largest, over the frames, of the least gap from the palm's own skin (within 3 cm of the palm's centre) to its surface. */
+  readonly heldGaps?: { object: string; side: Side; frames: number; skinGap: number; t: number; byFrame?: { t: number; mm: number }[] }[];
 }
 
 /** A contact as measured over its hold frames. */
@@ -375,7 +379,7 @@ function solveOnce(sheet: BeatSheet, avatars: Map<string, LoadedAvatar>, sources
   stage.gripFrom.clear();
   stage.handleGrips.clear();
   stage.restsOn.clear();
-  stage.report = { grips: [], puts: [], aims: [], contacts: [] };
+  stage.report = { grips: [], puts: [], aims: [], contacts: [], heldGaps: [] };
   stage.contacts.clear();
   stage.contactSkins.clear();
   stage.first = sheet.performers[0]!.id;
@@ -631,7 +635,7 @@ const stage = {
   /** Each performer's bone world matrices in the rest pose, for worn objects. */
   restBones: new Map<string, Map<string, THREE.Matrix4>>(),
   goals: new Map<Direction, { point: THREE.Vector3; axis?: THREE.Vector3; upright?: THREE.Quaternion }>(),
-  report: { grips: [], puts: [], aims: [], contacts: [] } as ObjectReport,
+  report: { grips: [], puts: [], aims: [], contacts: [], heldGaps: [] } as ObjectReport,
   /** Each contact's skin point, chosen once in the target bone's frame, and its measure so far. */
   contacts: new Map<Direction, { bone?: THREE.Object3D; prop?: Prop; child?: THREE.Object3D; local: THREE.Vector3; localN: THREE.Vector3; chosenAt: number; frames: number; gap: number; skinGap: number; near: number; sink: number; short: number; need?: string; layout?: 'across' | 'along'; byFrame: { t: number; gap: number; skinGap: number; near: number; sink: number; short: number }[] }>(),
   /** Each target's skin, posed once a frame (the take time it was posed at). */
@@ -1644,11 +1648,13 @@ function fitGrip(c: Cast, t: number, posed: Partial<Record<Side, HandPose>>): vo
         // The largest free curl below the cap, then its edge by a binary search.
         let free: number | undefined;
         let inside = cap;
-        for (let v = cap - 0.05; v >= -0.1 - 1e-9; v -= 0.05) {
+        // The thumb opens wide round a big object; a finger opens only a little past straight.
+        const floor = finger === 'thumb' ? THUMB_OPEN : -0.1;
+        for (let v = cap - 0.05; v >= floor - 1e-9; v -= 0.05) {
           if (at(v) <= GRIP_REST) { free = v; break; }
           inside = v;
         }
-        if (free === undefined) { ks[i] = Math.max(-0.1, Math.min(cap, 0)); touched = true; continue; }
+        if (free === undefined) { ks[i] = Math.max(floor, Math.min(cap, 0)); touched = true; continue; }
         let edge: number = free;
         for (let n = 0; n < 8; n++) {
           const mid: number = (edge + inside) / 2;
@@ -1659,6 +1665,122 @@ function fitGrip(c: Cast, t: number, posed: Partial<Record<Side, HandPose>>): vo
       }
       rig.applyFinger(finger, ks, pose.spread);
       bones[0]!.updateMatrixWorld(true);
+    }
+  }
+}
+
+/** How many times a held object is pushed out of the hand, and the fingers fit again, in one frame. */
+const SEAT_PASSES = 12;
+/** The halvings of the pull back onto the palm. */
+const SEAT_PULL_STEPS = 7;
+
+/**
+ * A held object rests on the hand's skin: it does not go into the palm or a
+ * finger that cannot open more. After the fingers fit, each object the hand
+ * closes on moves out of the skin that is deepest in it, along the surface's
+ * outward normal, and the fingers fit again. While the hand holds it, the
+ * push stays in the hold's offset, so the object does not sink back. The
+ * palm goes first: the fingers open and close, the palm does not.
+ */
+function seatHeld(c: Cast, t: number, posed: Partial<Record<Side, HandPose>>): void {
+  for (const s of SIDES) {
+    const rig = c.a.hands[s];
+    const held = gripOf(c.spec.id, s, t);
+    if (!rig || !held) continue;
+    const st = [...stage.props.values()].find((x) => x.prop === held.prop);
+    if (!st || st.fall) continue;
+    const hold = st.holdings.find((h) => h.performer === c.spec.id && h.side === s && t >= h.from - GRIP_CLOSE - 1e-6 && t <= h.to + 1e-6);
+    const run = hold ? stage.runs.get(hold) : undefined;
+    if (!hold || run?.released) continue;
+    const prop = st.prop;
+    const start = prop.position.clone();
+    // Out of the skin: the palm first, then any finger that cannot open more (also while the hand closes on it, before
+    // the take arrives: the hand nudges it).
+    for (let pass = 0; pass < SEAT_PASSES; pass++) {
+      const worst = deepestSkin(c, s, prop, pass === 0);
+      if (!worst) { if (pass > 0) break; continue; }
+      prop.position.addScaledVector(propNormal(prop, worst.part, worst.p, 0), -(worst.d - GRIP_REST * 0.5));
+      fitGrip(c, t, posed);
+    }
+    // Held, it comes back onto the palm's skin, as far as no finger or the palm goes into it.
+    if (run?.offset) {
+      const near = palmGap(c, s, prop);
+      if (near && near.gap > GRIP_REST) {
+        const out = prop.position.clone();
+        const step = propNormal(prop, near.part, near.p, 0).multiplyScalar(near.gap - GRIP_REST * 0.5);
+        let lo = 0, hi = 1;
+        for (let n = 0; n < SEAT_PULL_STEPS; n++) {
+          const k = n === 0 ? 1 : (lo + hi) / 2;
+          prop.position.copy(out).addScaledVector(step, k);
+          fitGrip(c, t, posed);
+          if (deepestSkin(c, s, prop, false)) hi = k; else { lo = k; if (n === 0) break; }
+        }
+        prop.position.copy(out).addScaledVector(step, lo);
+        fitGrip(c, t, posed);
+      }
+    }
+    if (run?.offset && prop.position.distanceToSquared(start) > 0) {
+      const hand = c.a.arms[s].hand;
+      const handAt = new THREE.Matrix4().compose(hand.getWorldPosition(new THREE.Vector3()), hand.getWorldQuaternion(new THREE.Quaternion()), new THREE.Vector3(1, 1, 1));
+      run.offset = handAt.invert().multiply(new THREE.Matrix4().compose(prop.position, prop.quaternion, new THREE.Vector3(1, 1, 1)));
+      if (st.last && st.last.t === t) st.last.p.copy(prop.position);
+    }
+  }
+  meterHeldGap(c, t);
+}
+
+/** The hand's skin point deepest in an object, past the rest depth (the palm's own skin only, or all of the hand's). */
+function deepestSkin(c: Cast, s: Side, prop: Prop, palmOnly: boolean): { d: number; p: THREE.Vector3; part: ReturnType<typeof propParts>[number] } | undefined {
+  const rig = c.a.hands[s]!;
+  let worst: { d: number; p: THREE.Vector3; part: ReturnType<typeof propParts>[number] } | undefined;
+  const p = new THREE.Vector3();
+  for (const x of c.armBody.hand[s]) {
+    if (palmOnly && x.bone !== rig.hand) continue;
+    skinned(x, p);
+    for (const part of propParts(prop)) {
+      const d = partDepth(prop, part, p, 0);
+      if (d > GRIP_REST && (!worst || d > worst.d)) worst = { d, p: p.clone(), part };
+    }
+  }
+  return worst;
+}
+
+/** The least gap from the palm's own skin (within 3 cm of the palm's centre) to an object's surface, and where (0 when in it). */
+function palmGap(c: Cast, s: Side, prop: Prop): { gap: number; p: THREE.Vector3; part: ReturnType<typeof propParts>[number] } | undefined {
+  const rig = c.a.hands[s];
+  if (!rig) return undefined;
+  const palm = rig.palmCenter(new THREE.Vector3());
+  const p = new THREE.Vector3();
+  let best: { gap: number; p: THREE.Vector3; part: ReturnType<typeof propParts>[number] } | undefined;
+  for (const x of c.armBody.hand[s]) {
+    if (x.bone !== rig.hand) continue;
+    skinned(x, p);
+    if (p.distanceTo(palm) > CONTACT_PALM_SKIN) continue;
+    for (const part of propParts(prop)) {
+      const gap = Math.max(0, -partDepth(prop, part, p, 0));
+      if (!best || gap < best.gap) best = { gap, p: p.clone(), part };
+    }
+  }
+  return best;
+}
+
+/** The held skin gap of each object this performer holds now (after its take arrives), as `ObjectReport.heldGaps` keeps it. */
+function meterHeldGap(c: Cast, t: number): void {
+  for (const s of SIDES) {
+    const rig = c.a.hands[s];
+    if (!rig) continue;
+    for (const st of stage.props.values()) {
+      const hold = st.holdings.find((h) => h.performer === c.spec.id && h.side === s && t >= h.from - 1e-6 && t <= h.to + 1e-6);
+      if (!hold || st.fall || stage.runs.get(hold)?.released) continue;
+      const near = palmGap(c, s, st.prop);
+      if (!near) continue;
+      const gap = near.gap;
+      const rows = (stage.report as { heldGaps?: NonNullable<ObjectReport['heldGaps']> }).heldGaps ??= [];
+      let row = rows.find((g) => g.object === st.prop.id && g.side === s);
+      if (!row) { row = { object: st.prop.id, side: s, frames: 0, skinGap: 0, t }; rows.push(row); }
+      row.frames += 1;
+      (row.byFrame ??= []).push({ t: round(t, 1000), mm: round(gap * 1000, 10) });
+      if (gap > row.skinGap) { row.skinGap = gap; row.t = t; }
     }
   }
 }
@@ -2821,6 +2943,7 @@ function solveFrame(cast: Cast[], c: Cast, t: number, dt: number, life: boolean,
   clearArms(cast, c, t);
   fitContacts(cast, c, t);
   fitGrip(c, t, posed);
+  seatHeld(c, t, posed);
   meterHandleGrips(c, t);
   moveWorn(c);
 
