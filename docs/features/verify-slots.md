@@ -323,9 +323,18 @@ held, the queue waited as designed.
 
 ## Acceptance criteria
 
-- [ ] Two full `verify:pr --no-cache` runs from two worktrees, started
+- [x] Two full `verify:pr --no-cache` runs from two worktrees, started
       together, both pass, three times in sequence. The wall time of each is
-      in this brief beside the wall time of one run alone.
+      in this brief beside the wall time of one run alone. (2026-12-09, at
+      eff3eaf259d6, `--full --no-cache`, all 13 steps, AC power, lid open,
+      kernel sleep and wake times unchanged in each round. One run alone:
+      2161 s. Paired rounds, run A / run B: p1 2512 s / 2509 s (load 9.6 at
+      the start), p2 2413 s / 2422 s (load 9.3), p3 2384 s / 2391 s (load
+      8.0). Two runs one after the other take about 4320 s, so a pair saves
+      about 1900 s. In each round the two runs held different slots;
+      `xr-capture` took every slot in one run while the other waited (172 s
+      in p3), then the first run waited 173 s for a slot for `xr-viewer`.
+      Logs: `output/accept/fixed/p1/` to `p3/`, `output/accept/rounds.log`.)
 - [x] A run prints its slot and its ports. A waiting run prints who holds
       each slot. (2026-12-01: a real `verify:pr` in a second worktree, both
       slots held by test holders, printed "waiting for a check slot (2 of 2
@@ -393,7 +402,7 @@ held, the queue waited as designed.
 
 | Acceptance criterion | Workflow or command | Inspectable artifact/result |
 |---|---|---|
-| Two parallel runs pass, three times | Two `verify:pr --no-cache` from two worktrees, started together | Logs and wall times (pending) |
+| Two parallel runs pass, three times | `output/accept/rounds.sh 6483 <A> <B>` (each round: `round.sh`, two `verify:pr --full --no-cache` started together) | `output/accept/rounds.log`, `output/accept/fixed/p1/` to `p3/` |
 | Slot and ports printed; waiters print holders | `output/slots/accept-kill.sh`: two test holders, then a real `verify:pr` in the second worktree (test lock port 39850, port base 44000) | `output/slots/kill-run.log`, `accept-kill.log` |
 | `kill -9` hands the slot on; steps stop | `output/slots/accept-locks.sh` (holder processes started with `node --import tsx`, so the killed PID is the holder) and `accept-kill.sh` | `output/slots/accept-locks.log`, `accept-kill.log` |
 | A stopped run leaves no web server on its port block | `output/slots/accept-tree.sh <worktree> TERM\|KILL <label>`, old code and new code | `output/slots/tree-*.log` |
