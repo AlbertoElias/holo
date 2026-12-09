@@ -7,6 +7,21 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
 
 ## Open
 
+### B-117 — Pipeline e2e needs the internet: no network fails it with `net::ERR_INTERNET_DISCONNECTED`
+
+- **Area:** apps/viewer-web (pipeline e2e suite; `e2e/bootstrap.ts` fails a page on console errors)
+- **Severity:** P3 (test flake; no product effect)
+- **Observed:** 2026-11-26, 16:57 and 16:58 EST, in two `verify:pr --no-cache` runs on `infra/verify-slots`, each on
+  its own ports: both failed `e2e/camera-take.pipeline.spec.ts` on two console errors
+  `Failed to load resource: net::ERR_INTERNET_DISCONNECTED`. The Mac was on battery, 27 minutes after a wake from
+  sleep (`pmset -g log`). Evidence: `docs/features/archive/verify-slots.md`, "Failed acceptance attempts".
+- **Expected:** the local pre-merge gate does not depend on outside hosts, or it says clearly that the network is
+  down.
+- **Cause:** the pipeline pages load files from outside hosts (webxr-input-profiles on jsdelivr, api.dicebear.com,
+  the Draco decoder on gstatic, drei-assets on raw.githack, `@iwer/sem` on unpkg), and the tests do not route these
+  requests. B-113 ("You're offline", the same day) can have the same cause.
+- **Reproduction:** not tried; turn the network off and run the pipeline suite.
+
 ### B-113 — Pipeline e2e: an unknown hologram id shows "You're offline" on a heavily loaded Mac (once)
 
 - **Area:** apps/viewer-web (`e2e/profiles.pipeline.spec.ts:124`, the `/h/<id>` page of an unknown id)
@@ -100,7 +115,8 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
 ### B-091 — verify:pr: the pipeline Playwright run does not exit after test timeouts
 
 - **Area:** `test:smoke:pipeline` (`@holoim/web` `test:e2e:pipeline`, Playwright teardown), `verify:pr` lock
-- **Severity:** P2 (a stuck run holds the machine-wide check lock, so every other `verify:pr` waits)
+- **Severity:** P2 (a stuck run holds a check slot, so every step that needs every slot, and every run
+  queued behind it, waits)
 - **Observed:** 2026-11-22, two runs: `verify:pr` on `bug/statue-off-centre` (pid 79871) and one in the
   story session.
 - **Evidence (`bug/statue-off-centre`):** the machine was overloaded (CPU 2% idle, 88 MB unused; `build`

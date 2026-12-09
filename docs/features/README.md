@@ -8,6 +8,7 @@ it is in flight: scope, acceptance criteria, and evidence live there, not in
 
 | Feature | Status | Brief |
 | --- | --- | --- |
+| verify:pr runs side by side (check slots, a port block for each slot) | Delivered 2026-12-09 | [verify-slots.md](archive/verify-slots.md) |
 | A hand that holds a big object with no handle (take goal on the prop's surface, thumb spread, a palm measure with the thumb base and knuckle pads) | Proposed; in the queue; design review not done | [big-object-holds.md](big-object-holds.md) |
 | One contact idea and a pose look (trial: an AI author writes who touches what, with no distances or angles) | Closed 2026-12-09: pose look on `main` (03348265595f); contact stopped, the big-object hold moved to its own brief | [contact-and-pose-look.md](contact-and-pose-look.md) |
 | AI prompt to hologram on mobile (BYOK + cheap LLM, Kokoro voice, private preview → revise → Post) | Delivered 2026-11-27 | [prompt-to-hologram.md](prompt-to-hologram.md) |
