@@ -109,8 +109,10 @@ replaced. `--dry-run` writes nothing.
 Each step runs in its own process group. SIGINT, SIGTERM and SIGHUP stop the
 groups, as before. A `kill -9` runs no handler, so a small guard process holds
 a pipe from `verify:pr` and gets the group of each running step. When the pipe
-closes, the guard sends SIGTERM to each group, then SIGKILL after 5 s. So the
-servers of a killed run do not stay on its ports or load the CPU.
+closes, the guard sends SIGTERM to each group, then SIGKILL after 5 s.
+Playwright starts each web server in a process group of its own, so the stop
+and the guard also signal the group of each descendant of a step (found with
+`ps`). So the servers of a killed run do not stay on its ports or load the CPU.
 
 ### Port lease
 
@@ -296,6 +298,29 @@ has that merge; the acceptance runs below start after it. Logs:
   The Mac slept until 00:43.
 - Logs: `output/accept/fixed/alone2/`, `output/accept/fixed/r1/`.
 
+**Fifth attempt (2026-12-09, round p1).** AC power, lid open, no sleep. Both
+runs passed `doctor` and `ci-areas`, then waited for a slot until the time
+limit stopped them at 6518 s; no test ran. Run A printed the cause: "slot 2
+is free but cannot be used: port 42105 by PID 49721 (node) is in use", and
+the same for port 42005. The two processes were the knowledge suite's Vite
+servers from round 1, which the watcher had stopped with SIGTERM 26 hours
+before. Playwright starts its web server in a process group of its own, so
+the SIGTERM that `verify:pr` sends to each step's group did not reach it, and
+the guard did not either. This was a defect in the stop of a step (the
+section "Steps of a killed run"), not in the slots: with both port blocks
+held, the queue waited as designed.
+
+- Fix: the stop and the guard also signal the group of each descendant of a
+  step.
+- Proof (`output/slots/accept-tree.sh`, a real `verify:pr --full --no-cache`
+  stopped while the knowledge suite's web server listens, test lock port
+  39850, port base 45000): on the old code, SIGTERM to `verify-pr` left the
+  Vite server on 45105; on the new code, 10 s after SIGTERM and 10 s after
+  `kill -9`, nothing listened on 45100-45199 and no process of the run was
+  left (`tree-old-term.log`, `tree-new-term.log`, `tree-new-kill.log`).
+- The round driver now also waits while a process listens on 42000-42199.
+- Logs: `output/accept/fixed/p1/`.
+
 ## Acceptance criteria
 
 - [ ] Two full `verify:pr --no-cache` runs from two worktrees, started
@@ -341,6 +366,7 @@ has that merge; the acceptance runs below start after it. Logs:
 | A worktree on old code | It uses slot 0 and the default ports; new runs use neither, and try slot 0 last |
 | Two runs in one worktree overwrite `output/` | `output/verify-pr.pid`; the second run exits with a message |
 | `verify:pr` is killed with `kill -9`; its steps stay | The guard process stops each step's group when its pipe closes |
+| Playwright's web server is in a group of its own, so a stopped step leaves it on the slot's ports (round p1, 2026-12-09) | The stop and the guard also signal the group of each descendant of the step |
 | A dead waiter's PID is in use again | Tickets have a heartbeat; an untouched ticket is removed after 60 s |
 | A port in the environment is another run's | The lease always wins; only `VERIFY_PR_NO_LOCK=1` keeps environment values |
 | Two runs load the CPU so much that timing checks fail (B-039) | 2 slots; `xr-capture` (real-time checks) takes every slot; the measurement above |
@@ -370,6 +396,7 @@ has that merge; the acceptance runs below start after it. Logs:
 | Two parallel runs pass, three times | Two `verify:pr --no-cache` from two worktrees, started together | Logs and wall times (pending) |
 | Slot and ports printed; waiters print holders | `output/slots/accept-kill.sh`: two test holders, then a real `verify:pr` in the second worktree (test lock port 39850, port base 44000) | `output/slots/kill-run.log`, `accept-kill.log` |
 | `kill -9` hands the slot on; steps stop | `output/slots/accept-locks.sh` (holder processes started with `node --import tsx`, so the killed PID is the holder) and `accept-kill.sh` | `output/slots/accept-locks.log`, `accept-kill.log` |
+| A stopped run leaves no web server on its port block | `output/slots/accept-tree.sh <worktree> TERM\|KILL <label>`, old code and new code | `output/slots/tree-*.log` |
 | Every-slot step order | `output/slots/accept-locks.sh`, second part | `output/slots/accept-locks.log` |
 | ci-emulate takes a slot; a second one waits | `output/slots/accept-emulate.sh`: `scripts/ci-emulate.sh true` from two worktrees (test lock port 39870) | `output/slots/emulate-a.log`, `emulate-b.log` |
 
@@ -390,11 +417,13 @@ No other vendor had quota, so two Claude lenses ran in fresh contexts.
 
 ## Known limits
 
-- After `kill -9` of `verify:pr`, the guard stops each step's process group.
-  Playwright starts its web servers in their own groups, so they can stay on
-  the slot's ports (as in B-091). The port probe then skips that slot for
-  one-slot steps, and an every-slot step uses another slot's ports. With 2
-  slots and both blocks held, runs wait until the servers are stopped by hand.
+- A process that is not a step of a run (a server started by hand, another
+  program, or a server that left the step's process tree before the stop,
+  so the `ps` walk does not find it) can listen on a slot's ports. The port
+  probe then skips that slot for one-slot steps, and an every-slot step uses
+  another slot's ports. With 2 slots and both blocks held, runs wait without
+  a time limit until the process is stopped by hand; the first waiter prints
+  its PID.
   While it waits, a first waiter for every slot binds every slot and frees it
   again about once a second, so readers see it as a holder on and off
   (verifier, 2026-12-01).

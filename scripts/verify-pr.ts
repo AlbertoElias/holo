@@ -169,10 +169,36 @@ function resolveAreas(full: boolean, fetch: boolean): { areas: Record<string, bo
 // next slot holder needs.
 const running = new Set<number>();
 
+// Playwright starts each web server in a process group of its own, so a signal
+// to the step's group does not reach it, and the server stays on the slot's
+// ports. So the stop also signals the group of each descendant of the step.
+// GUARD below has the same walk in plain JavaScript.
+function stepGroups(roots: Iterable<number>): Set<number> {
+  const groups = new Set(roots);
+  const listing = spawnSync("ps", ["-A", "-o", "pid=,ppid=,pgid="], { encoding: "utf8" }).stdout ?? "";
+  const rows = listing
+    .trim()
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/).map(Number));
+  const pids = new Set(rows.filter(([, , pgid]) => groups.has(pgid!)).map(([pid]) => pid!));
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [pid, ppid, pgid] of rows) {
+      if (pids.has(pid!) || !pids.has(ppid!)) continue;
+      pids.add(pid!);
+      if (pgid! > 1) groups.add(pgid!);
+      grew = true;
+    }
+  }
+  return groups;
+}
+
 function stopChildren(signal: NodeJS.Signals): void {
-  for (const pid of running) {
+  for (const group of stepGroups(running)) {
+    // The guard also gets each found group: it sends SIGKILL after 5 s.
+    if (!running.has(group)) guardStep(group, true);
     try {
-      process.kill(-pid, signal);
+      process.kill(-group, signal);
     } catch {
       // already gone
     }
@@ -182,11 +208,26 @@ function stopChildren(signal: NodeJS.Signals): void {
 // A verify:pr killed with SIGKILL runs no handler, so a guard process stops
 // the steps' groups: it reads "+<pgid>" and "-<pgid>" lines on a pipe from
 // this process, and when the pipe closes (this process exited, however it
-// died) it sends SIGTERM to each group still listed, then SIGKILL after 5 s.
+// died) it sends SIGTERM to each group still listed and to the group of each
+// descendant of those groups (stepGroups), then SIGKILL after 5 s.
 const GUARD = `
+const { spawnSync } = require("node:child_process");
 const groups = new Set();
 let buffer = "";
-const signal = (name) => { for (const group of groups) { try { process.kill(-group, name); } catch {} } };
+const walk = () => {
+  const rows = (spawnSync("ps", ["-A", "-o", "pid=,ppid=,pgid="], { encoding: "utf8" }).stdout || "").trim().split("\\n").map((line) => line.trim().split(/\\s+/).map(Number));
+  const pids = new Set(rows.filter((row) => groups.has(row[2])).map((row) => row[0]));
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [pid, ppid, pgid] of rows) {
+      if (pids.has(pid) || !pids.has(ppid)) continue;
+      pids.add(pid);
+      if (pgid > 1) groups.add(pgid);
+      grew = true;
+    }
+  }
+};
+const signal = (name) => { walk(); for (const group of groups) { try { process.kill(-group, name); } catch {} } };
 process.stdin.on("data", (chunk) => {
   buffer += chunk;
   for (let end = buffer.indexOf("\\n"); end >= 0; end = buffer.indexOf("\\n")) {
