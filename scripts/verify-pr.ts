@@ -18,7 +18,7 @@
 //   --no-cache  run every selected step (also VERIFY_PR_NO_CACHE=1); passes are still stored
 //
 // A few verify:pr runs check at the same time on the machine, one step in each
-// check slot (scripts/verify-lock.ts, docs/features/verify-slots.md). A run
+// check slot (scripts/verify-lock.ts, docs/features/archive/verify-slots.md). A run
 // takes a slot for each step that runs and is not `free` (doctor and
 // ci-areas: seconds, no server), and releases it after the step. It waits
 // only when every slot is in use, and prints who holds them. A step marked
@@ -99,7 +99,7 @@ export const STEPS: Step[] = [
   { area: "authoring_solver", label: "solver-regression", command: "pnpm --filter @holoim/capture run test:authoring:solver" },
   // Capture XR runs real-time checks (mic-mouth plays sound, ar-record and
   // height count frames per second): beside another heavy step they fail as
-  // too slow (docs/features/verify-slots.md, measurement).
+  // too slow (docs/features/archive/verify-slots.md, measurement).
   { area: "capture_xr", label: "xr-capture", command: "pnpm run test:xr:capture", cache: { inputs: "code" }, alone: "runs real-time checks" },
   { area: "web", label: "xr-viewer", command: "pnpm run test:xr:viewer", cache: viewerSpecs("test-e2e-mocked") }
 ];

@@ -14,7 +14,7 @@ entry to [`docs/archive/closed-bugs.md`](docs/archive/closed-bugs.md).
 - **Observed:** 2026-11-26, 16:57 and 16:58 EST, in two `verify:pr --no-cache` runs on `infra/verify-slots`, each on
   its own ports: both failed `e2e/camera-take.pipeline.spec.ts` on two console errors
   `Failed to load resource: net::ERR_INTERNET_DISCONNECTED`. The Mac was on battery, 27 minutes after a wake from
-  sleep (`pmset -g log`). Evidence: `docs/features/verify-slots.md`, "Failed acceptance attempts".
+  sleep (`pmset -g log`). Evidence: `docs/features/archive/verify-slots.md`, "Failed acceptance attempts".
 - **Expected:** the local pre-merge gate does not depend on outside hosts, or it says clearly that the network is
   down.
 - **Cause:** the pipeline pages load files from outside hosts (webxr-input-profiles on jsdelivr, api.dicebear.com,

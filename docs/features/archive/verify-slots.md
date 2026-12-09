@@ -1,7 +1,7 @@
 # Feature brief: verify:pr runs side by side (port lease and check slots)
 
 **Lead:** Claude (branch `infra/port-leases`; first built on `infra/verify-slots`)
-**Status:** Reviewed (design review 2026-11-24); in implementation
+**Status:** Complete (delivered 2026-12-09)
 **Layer:** None. Developer tooling; no product behavior changes.
 
 ## User outcome
@@ -358,11 +358,18 @@ held, the queue waited as designed.
       the emulation lock and slot 2; B printed "waiting for the Docker
       emulation lock" with A's PID, branch and worktree, and took the lock
       and a slot 130 s later, when A ended.)
-- [ ] `pnpm run doctor` and `pnpm run verify:pr` pass. The lines about the
+- [x] `pnpm run doctor` and `pnpm run verify:pr` pass. The lines about the
       lock and the ports in `AGENTS.md` and `AGENT_CONTRACT.md` agree with
-      the code.
-- [ ] A proof video shows two runs in progress at the same time and both
-      results.
+      the code. (2026-12-09: `verify:pr` on the branch merged with
+      `origin/main` 5dbad7f002e4 passed; the 7 suites that the diff does not
+      affect were skipped, and they passed in all six paired runs. Both
+      files checked line by line against `verify-lock.ts` and `verify-pr.ts`;
+      the arrival-order line in `AGENT_CONTRACT.md` was fixed earlier.)
+- [x] A proof video shows two runs in progress at the same time and both
+      results. (2026-12-09: round p3 at real time, 2395 s, rendered from the
+      two time-stamped logs; both runs' slots and ports, the every-slot wait
+      for `xr-capture`, and "PASSED in 2383s" and "PASSED in 2390s". Kept
+      outside git, in the main checkout's `apps/capture/output/`.)
 
 ## Failure cases considered
 

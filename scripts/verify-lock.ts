@@ -1,6 +1,6 @@
 // Machine-wide check slots, so that a few heavy local checks run at the same
 // time across worktrees, and no more: `verify:pr` and `scripts/ci-emulate.sh`
-// take them (docs/features/verify-slots.md).
+// take them (docs/features/archive/verify-slots.md).
 //
 // A slot is a TCP listener on loopback, port VERIFY_PR_LOCK_PORT + k for slot
 // k (default 39417, 39418, ...). Binding is exclusive and the kernel releases
@@ -13,7 +13,7 @@
 // from an old-code waiter while another slot is free.
 //
 // The number of slots is VERIFY_PR_SLOTS, else DEFAULT_SLOTS (slotCount; the
-// measurement in docs/features/verify-slots.md). Each slot owns a block of
+// measurement in docs/features/archive/verify-slots.md). Each slot owns a block of
 // ports (portLease), so two runs never bind the same port. Parallel runs on
 // the suites' fixed default ports collided before (B-039).
 //
@@ -80,7 +80,7 @@ export function lockPort(env: NodeJS.ProcessEnv = process.env): number {
  * Slots when VERIFY_PR_SLOTS is not set. A constant, not a formula from the
  * CPU count and the memory: each run reads it from its own code, and the real
  * limit is the largest count any run uses. Two heavy suites side by side pass
- * on a 10-CPU, 32 GB laptop (the measurement in docs/features/verify-slots.md).
+ * on a 10-CPU, 32 GB laptop (the measurement in docs/features/archive/verify-slots.md).
  */
 export const DEFAULT_SLOTS = 2;
 

@@ -154,7 +154,7 @@ hosted CI is still a defect to explain, not something to rerun.
   process holds (a server left behind) is not used, and the waiter names the
   process. Only one run at a time in a worktree; a second exits with a
   message. `VERIFY_PR_NO_LOCK=1` takes no slot and no ports. See
-  [`docs/features/verify-slots.md`](docs/features/verify-slots.md).
+  [`docs/features/archive/verify-slots.md`](docs/features/archive/verify-slots.md).
 - `verify:pr` does not run a selected step again when the same inputs already
   passed it, in this worktree or another one (`scripts/verify-cache.ts`,
   [`docs/features/archive/verify-result-cache.md`](docs/features/archive/verify-result-cache.md)).

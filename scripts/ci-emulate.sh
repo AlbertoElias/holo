@@ -36,7 +36,7 @@ root="$(git rev-parse --show-toplevel)"
 # One emulation at a time: one asks for 16 GB, more than Docker's VM usually
 # has, and overlapping emulations crash pages and time out navigations. An
 # emulation also takes one of the machine's check slots, which verify:pr runs
-# share (scripts/verify-lock.ts, docs/features/verify-slots.md). A waiter
+# share (scripts/verify-lock.ts, docs/features/archive/verify-slots.md). A waiter
 # prints who holds the emulation lock or the slots. CI_EMULATE_NO_LOCK=1
 # skips both.
 if [ -z "${CI_EMULATE_NO_LOCK:-}" ] && [ -z "${CI_EMULATE_LOCKED:-}" ]; then
