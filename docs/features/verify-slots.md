@@ -319,7 +319,7 @@ held, the queue waited as designed.
   `kill -9`, nothing listened on 45100-45199 and no process of the run was
   left (`tree-old-term.log`, `tree-new-term.log`, `tree-new-kill.log`).
 - The round driver now also waits while a process listens on 42000-42199.
-- Logs: `output/accept/fixed/p1/`.
+- Logs: `output/accept/fixed/p1-stall/`.
 
 ## Acceptance criteria
 
