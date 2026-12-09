@@ -434,7 +434,12 @@ production and needs the owner's word.
   it, then `{ "kind": "put", "side": "right", "object": "loaf", "on":
   "counter" }`. A performer can also start holding it (`"hold": { "right":
   "loaf" }`). When a take or put misses, `make.ts` tries moving the surface
-  and its height and prints the edit that lands it.
+  and its height and prints the edit that lands it. A held object needs a
+  grip radius under 4.8 cm or a named handle part (`"grip": "<part>"`).
+  With a bigger grip and no handle, the hand goes into the object or stays
+  away from it (the finger curl stops at its floor from 4.83 cm,
+  `lib/direct.ts:2157`), until
+  [big-object-holds](../../../docs/features/big-object-holds.md) lands.
 - **Pick up something low.** For a surface below the hips (a low table, the
   ground), bend first and keep the bend through the take: give the bend beat
   a `hold` that reaches past the take's end. The bend ends on its own after

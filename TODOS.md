@@ -34,6 +34,11 @@ it from the item below instead of duplicating its status here.
 
 ## Next
 
+- [ ] A hand that holds a big object with no handle (grip radius 4.8 cm or <!-- T-d6a29e -->
+  more): the palm and fingers on the prop's surface at the take and during the
+  carry. Two solver rounds failed; the owner queued it as a feature on
+  2026-12-09. Owned by
+  [`docs/features/big-object-holds.md`](docs/features/big-object-holds.md).
 - [ ] VR arms, the gaps left by <!-- T-18dd51 -->
   [`docs/features/archive/vr-arm-natural.md`](docs/features/archive/vr-arm-natural.md):
   a partial `ARM_REACH_ONLY` run judges only its own segments, and the arms
