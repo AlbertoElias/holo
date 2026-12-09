@@ -1,7 +1,7 @@
 # Feature brief: one contact idea and a pose look (trial)
 
 **Lead:** Claude (lead session)  
-**Status:** Trial complete (2026-11-27); waits for the owner's decision. Design review 2026-11-26: approve with changes; the changes are in this text
+**Status:** Closed 2026-12-09. The pose look landed on `main` (merge 03348265595f, 2026-12-07). Contact is stopped; the hold of a big object moved to [big-object-holds.md](big-object-holds.md). Design review 2026-11-26: approve with changes; the changes are in this text
 **Layer:** event (the authoring tool builds the recorded event; no change to the view)
 
 ## Why
@@ -32,7 +32,7 @@ set.
 **Included:** two parts, built in this order.
 
 1. **Pose look.** A command that shows one moment (frame `f`) of a sheet.
-   - It solves frames 0 to `f + 13` with the full solve (`solveTake`: pass 1, then up
+   - It solves frames 0 to `f + 39` (`CLEAR_LOOKAHEAD`) with the full solve (`solveTake`: pass 1, then up
      to 3 clearing rounds). The sheet keeps its duration, and only the frame loop
      stops early, because the life schedule depends on the duration. The
      solver carries state between frames (the clearing plan, the lift ease, the twist
@@ -49,6 +49,11 @@ set.
      solve passes take 67 s. Decision: the full look stays the default, a warm
      process and a labelled first-pass-only look are added, and the tool turns the
      second picture to the view where the hand is not hidden.
+   - After the speed fixes (2026-12-07): each avatar's eye view is measured one time
+     (solve passes 2 to 4 go from about 60 s to about 5 s), and the hand views are
+     scored 6 times faster (the pictures phase goes from 52.8 s to 8.3 s). The goodbye
+     look at 2.90 s takes 36 s, against 81.6 s before. `--watch` keeps the loaded
+     avatars between looks, so a later look starts at the solve.
 2. **Contact, as a trial.** One new direction:
    `{ "kind": "contact", "part": "rightPalm", "on": "him.leftUpperArm", "fit": "rest" }`
    with the usual beat times.
@@ -127,7 +132,7 @@ capture app, so it adds no authoring action to the capture history.
 | Arm clearing pushes the hand off the surface that it must touch | The target is exempt for that hand; contact is solved after clearing; clearing moves only the elbow |
 | A wrist limit (roll 85°, flex 60°, extend 55°, radial 20°, ulnar 30°) makes a flat palm not possible | The tool reports "not possible at this angle" with the nearest pose; it does not pass a limit |
 | The named part is the wrong bone (`leftShoulder` is the root near the neck) | The tool lists the surface names an author can use |
-| The pose look shows a pose that the full build does not make | It solves frames 0 to `f + 13` with both passes; the third criterion compares the two |
+| The pose look shows a pose that the full build does not make | It solves frames 0 to `f + 39` with every pass; the third criterion compares the two |
 | The pose look is slow because setup, not the solve, takes the time | Measure the phases first; the fallbacks are in the scope |
 | The stone leaves the hand or attaches twice | `contact` gives only the goal and palm; the attach stays with `take` |
 | The hand does not follow the door as it swings | The target is the door part; the criterion for the baker case reads the present bars |
@@ -201,3 +206,18 @@ The owner decides if the pose look lands alone, and if contact gets one more rou
 
 None. The trial changes how a take is built. The takes play through the present
 export and viewer, which do not change.
+
+## Final state (2026-12-09)
+
+- **Pose look: landed.** Merge 03348265595f on `main` (from `feature/pose-look-only`,
+  2026-12-07): `scripts/authoring/pose-look.ts` with a 39-frame window
+  (`f + CLEAR_LOOKAHEAD`), `--first-pass-only` and `--watch`. The goodbye look at
+  2.90 s takes 36 s (pictures 8.3 s). The 30-second gate is not met.
+- **Contact: stopped.** The `contact` direction (`feature/pose-look`) is not merged.
+  The owner gave contact one more round on 2026-12-07, aimed at the held loaf and
+  stone (`feature/held-contact`, commit 847f86411e21). It failed: `held.skinGap`
+  51.2 mm on the stone and 59.3 mm on the loaf, and 4 of 7 regression cases worse than
+  their pins. On 2026-12-09 the owner decided that there is no third round.
+- **The hold of a big object with no handle** is a queued feature:
+  [big-object-holds.md](big-object-holds.md). A target that moves during the hold (the
+  door handle, the goodbye arm) stays out of scope.
