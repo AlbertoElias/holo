@@ -27,7 +27,7 @@ test.describe("Mobile AI prompt-to-hologram flow", () => {
           serverLlmAvailable: true,
           serverProvider: "anthropic",
           voiceAvailable: true,
-          supportedByokProviders: ["anthropic", "openai", "openrouter"]
+          supportedByokProviders: ["anthropic", "openai", "google", "openrouter"]
         }
       })
     );
@@ -164,20 +164,20 @@ test.describe("Mobile AI prompt-to-hologram flow", () => {
     await page.getByRole("button", { name: /Notice me, smile warmly/i }).click();
     await page.getByRole("button", { name: "Ink" }).click();
     await page.getByRole("button", { name: /Use my own API key/i }).click();
-    await page.getByLabel("Provider").selectOption("openai");
+    await page.getByLabel("Provider").selectOption("google");
     await page.getByLabel(/API key/i).fill("sk-test-byok-e2e-9999");
 
     // 3. Generate and wait for the 3D preview canvas.
     await page.getByRole("button", { name: "Generate hologram" }).click();
     await expect(page.getByRole("status")).toContainText("Warm Hello");
     await expect(page.locator(".prompt-stage canvas")).toBeVisible();
-    expect(capturedHeaders[0]).toMatchObject({ provider: "openai", apiKey: "sk-test-byok-e2e-9999" });
+    expect(capturedHeaders[0]).toMatchObject({ provider: "google", apiKey: "sk-test-byok-e2e-9999" });
 
     // 4. Revise in one line.
     await page.getByLabel("Tweak this hologram").fill("Make them look even happier");
     await page.getByRole("button", { name: "Revise hologram" }).click();
     await expect(page.getByRole("status")).toContainText("Warm Hello (Brighter)");
-    expect(capturedHeaders[1]).toMatchObject({ provider: "openai", apiKey: "sk-test-byok-e2e-9999" });
+    expect(capturedHeaders[1]).toMatchObject({ provider: "google", apiKey: "sk-test-byok-e2e-9999" });
 
     // 5. Explicitly Post to feed.
     await page.getByRole("button", { name: "Post to feed" }).click();

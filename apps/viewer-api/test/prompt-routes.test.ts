@@ -78,34 +78,35 @@ describe("prompt-to-hologram routes", () => {
         nextFetchErrorKeyLeak = null;
         return new Response(`Invalid API key: ${leak}`, { status: 401 });
       }
-      return new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  title: "BYOK Wave",
-                  intent: "Waves hello from BYOK.",
-                  duration: 6,
-                  performers: [{ id: "me", avatar: "house:ink", at: [0, 0], facing: 0, seed: 3 }],
-                  marks: { viewer: [0, 1.55, 2.5] },
-                  beats: [
-                    {
-                      id: "wave",
-                      performer: "me",
-                      at: 0.5,
-                      hold: 2,
-                      intent: "Waves hello.",
-                      directions: [{ kind: "gesture", name: "wave", side: "right", count: 2 }]
-                    }
-                  ]
-                })
-              }
-            }
-          ]
-        }),
-        { status: 200, headers: { "content-type": "application/json" } }
-      );
+      const sheetJson = JSON.stringify({
+        title: "BYOK Wave",
+        intent: "Waves hello from BYOK.",
+        duration: 6,
+        performers: [{ id: "me", avatar: "house:ink", at: [0, 0], facing: 0, seed: 3 }],
+        marks: { viewer: [0, 1.55, 2.5] },
+        beats: [
+          {
+            id: "wave",
+            performer: "me",
+            at: 0.5,
+            hold: 2,
+            intent: "Waves hello.",
+            directions: [{ kind: "gesture", name: "wave", side: "right", count: 2 }]
+          }
+        ]
+      });
+      if (lastFetchUrl.includes("generativelanguage.googleapis.com")) {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        lastFetchAuth = hdrs["x-goog-api-key"] ?? "";
+        return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: sheetJson }] } }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: sheetJson } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
     };
 
     const promptRunner = createPromptRunner({
@@ -165,7 +166,7 @@ describe("prompt-to-hologram routes", () => {
     expect(caps.json()).toMatchObject({
       serverLlmAvailable: true,
       serverProvider: "mock",
-      supportedByokProviders: ["anthropic", "openai", "openrouter"]
+      supportedByokProviders: ["anthropic", "openai", "google", "openrouter"]
     });
 
     const unauth = await app.inject({
@@ -268,6 +269,20 @@ describe("prompt-to-hologram routes", () => {
     const row = await prisma.promptJob.findUnique({ where: { id: okJob.id } });
     expect(row?.status).toBe("ready");
     expect(JSON.stringify(row)).not.toContain(secretKey);
+
+    // Google Gemini 4 Neon BYOK sends the key in x-goog-api-key (never in the URL).
+    const googleKey = "AIza-byok-neon-secret-67890";
+    const googleRes = await app.inject({
+      method: "POST",
+      url: "/api/prompts",
+      headers: { ...bearer(alice), "x-llm-provider": "google", "x-llm-api-key": googleKey },
+      payload: { prompt: "Wave hello with Neon", finish: "light" }
+    });
+    expect(googleRes.statusCode).toBe(202);
+    await runner.waitForIdle();
+    expect(lastFetchUrl).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent");
+    expect(lastFetchUrl).not.toContain(googleKey);
+    expect(lastFetchAuth).toBe(googleKey);
 
     // If upstream echoes the key in an error, it must be redacted before saving.
     nextFetchErrorKeyLeak = secretKey;

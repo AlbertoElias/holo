@@ -77,10 +77,11 @@ const envSchema = z.object({
   CAPTURE_ORIGINS: z.string().default("https://holoim-capture.pages.dev,https://*.holoim-capture.pages.dev"),
   // AI prompt-to-hologram (docs/features/prompt-to-hologram.md): optional server
   // LLM defaults (users may also pass BYOK headers per request).
-  PROMPT_LLM_PROVIDER: z.enum(["anthropic", "openai", "openrouter", "workers-ai", "mock"]).optional(),
+  PROMPT_LLM_PROVIDER: z.enum(["anthropic", "openai", "google", "openrouter", "workers-ai", "mock"]).optional(),
   PROMPT_LLM_MODEL: optionalSecret,
   ANTHROPIC_API_KEY: optionalSecret,
   OPENAI_API_KEY: optionalSecret,
+  GOOGLE_API_KEY: optionalSecret,
   OPENROUTER_API_KEY: optionalSecret,
   PROMPT_ENABLE_VOICE: boolFromEnv,
   PROMPT_BUILD_TIMEOUT_MS: z.coerce.number().int().positive().default(180_000)
@@ -129,6 +130,7 @@ const parsed = envSchema.parse({
   PROMPT_LLM_MODEL: process.env.PROMPT_LLM_MODEL,
   ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
   OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+  GOOGLE_API_KEY: process.env.GOOGLE_API_KEY,
   OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
   PROMPT_ENABLE_VOICE: process.env.PROMPT_ENABLE_VOICE,
   PROMPT_BUILD_TIMEOUT_MS: process.env.PROMPT_BUILD_TIMEOUT_MS

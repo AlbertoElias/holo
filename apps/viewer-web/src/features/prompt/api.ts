@@ -19,7 +19,7 @@ const apiBase = `${apiOrigin}/api`;
 const BYOK_STORAGE_KEY = "holoim.prompt.byok";
 
 export type ByokConfig = {
-  provider: Extract<PromptLlmProvider, "anthropic" | "openai" | "openrouter">;
+  provider: Extract<PromptLlmProvider, "anthropic" | "openai" | "google" | "openrouter">;
   apiKey: string;
   model: string;
 };
@@ -33,7 +33,9 @@ export function loadByokConfig(): ByokConfig {
     if (!raw) return { provider: "anthropic", apiKey: "", model: "" };
     const parsed = JSON.parse(raw) as Partial<ByokConfig>;
     const provider =
-      parsed.provider === "openai" || parsed.provider === "openrouter" ? parsed.provider : "anthropic";
+      parsed.provider === "openai" || parsed.provider === "google" || parsed.provider === "openrouter"
+        ? parsed.provider
+        : "anthropic";
     return {
       provider,
       apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey : "",

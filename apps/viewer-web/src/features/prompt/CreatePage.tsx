@@ -297,9 +297,10 @@ export function CreatePage() {
                           updateByok({ provider: event.target.value as ByokConfig["provider"] })
                         }
                       >
-                        <option value="anthropic">Anthropic (Claude Haiku — cheapest)</option>
-                        <option value="openai">OpenAI (GPT-4o-mini)</option>
-                        <option value="openrouter">OpenRouter</option>
+                        <option value="anthropic">Anthropic (Claude Opus 5.5)</option>
+                        <option value="openai">OpenAI (GPT-6.3 Astra)</option>
+                        <option value="google">Google (Gemini 4 Neon)</option>
+                        <option value="openrouter">OpenRouter (Neon / Astra / Opus)</option>
                       </select>
                     </label>
                     <label className="upload-field" htmlFor={apiKeyId}>
@@ -320,7 +321,7 @@ export function CreatePage() {
                         id={modelId}
                         className="upload-input"
                         type="text"
-                        placeholder="Leave blank for cheapest default"
+                        placeholder="Leave blank for frontier default (e.g. openai/gpt-6.3-astra)"
                         value={byok.model}
                         onChange={(event) => updateByok({ model: event.target.value })}
                       />

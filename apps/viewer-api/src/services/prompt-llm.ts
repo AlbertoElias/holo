@@ -23,14 +23,15 @@ export type GenerateBeatSheetInput = {
 };
 
 const DEFAULT_MODELS: Record<PromptLlmProvider, string> = {
-  anthropic: "claude-haiku-4-5-20251001",
-  openai: "gpt-4o-mini",
-  openrouter: "anthropic/claude-3.5-haiku",
-  "workers-ai": "@cf/meta/llama-3.1-8b-instruct",
+  anthropic: "claude-opus-5-5-20260921",
+  openai: "gpt-6.3-astra",
+  google: "gemini-4-neon",
+  openrouter: "google/gemini-4-neon",
+  "workers-ai": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
   mock: "mock-director-v1"
 };
 
-export const SUPPORTED_BYOK_PROVIDERS: PromptLlmProvider[] = ["anthropic", "openai", "openrouter"];
+export const SUPPORTED_BYOK_PROVIDERS: PromptLlmProvider[] = ["anthropic", "openai", "google", "openrouter"];
 
 function headerValue(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
   const raw = headers[name] ?? headers[name.toLowerCase()];
@@ -49,6 +50,9 @@ export function resolveServerLlmConfig(): LlmConfig | null {
   }
   if (explicit === "openai" && env.OPENAI_API_KEY) {
     return { provider: "openai", apiKey: env.OPENAI_API_KEY, model: env.PROMPT_LLM_MODEL ?? DEFAULT_MODELS.openai, isByok: false };
+  }
+  if (explicit === "google" && env.GOOGLE_API_KEY) {
+    return { provider: "google", apiKey: env.GOOGLE_API_KEY, model: env.PROMPT_LLM_MODEL ?? DEFAULT_MODELS.google, isByok: false };
   }
   if (explicit === "openrouter" && env.OPENROUTER_API_KEY) {
     return { provider: "openrouter", apiKey: env.OPENROUTER_API_KEY, model: env.PROMPT_LLM_MODEL ?? DEFAULT_MODELS.openrouter, isByok: false };
@@ -69,6 +73,9 @@ export function resolveServerLlmConfig(): LlmConfig | null {
     }
     if (env.OPENAI_API_KEY) {
       return { provider: "openai", apiKey: env.OPENAI_API_KEY, model: env.PROMPT_LLM_MODEL ?? DEFAULT_MODELS.openai, isByok: false };
+    }
+    if (env.GOOGLE_API_KEY) {
+      return { provider: "google", apiKey: env.GOOGLE_API_KEY, model: env.PROMPT_LLM_MODEL ?? DEFAULT_MODELS.google, isByok: false };
     }
     if (env.OPENROUTER_API_KEY) {
       return { provider: "openrouter", apiKey: env.OPENROUTER_API_KEY, model: env.PROMPT_LLM_MODEL ?? DEFAULT_MODELS.openrouter, isByok: false };
@@ -94,7 +101,7 @@ export function resolveLlmConfig(headers: Record<string, string | string[] | und
   if (byokKey) {
     const parsedProvider = promptLlmProviderSchema.safeParse(byokProviderRaw ?? "anthropic");
     if (!parsedProvider.success || parsedProvider.data === "mock" || parsedProvider.data === "workers-ai") {
-      throw new Error("Unsupported x-llm-provider. Use anthropic, openai, or openrouter.");
+      throw new Error("Unsupported x-llm-provider. Use anthropic, openai, google, or openrouter.");
     }
     return {
       provider: parsedProvider.data,
@@ -333,7 +340,7 @@ export async function generateBeatSheet(input: GenerateBeatSheetInput): Promise<
         },
         body: JSON.stringify({
           model: llm.model,
-          max_tokens: 1800,
+          max_tokens: 3200,
           temperature: 0.6,
           system: SYSTEM_PROMPT,
           messages: [{ role: "user", content: userMessage }]
@@ -362,8 +369,7 @@ export async function generateBeatSheet(input: GenerateBeatSheetInput): Promise<
         },
         body: JSON.stringify({
           model: llm.model,
-          temperature: 0.6,
-          max_tokens: 1800,
+          ...(llm.provider === "openai" ? { max_completion_tokens: 3200 } : { max_tokens: 3200, temperature: 0.6 }),
           response_format: { type: "json_object" },
           messages: [
             { role: "system", content: SYSTEM_PROMPT },
@@ -377,6 +383,35 @@ export async function generateBeatSheet(input: GenerateBeatSheetInput): Promise<
       }
       const data = (await response.json()) as { choices?: Array<{ message?: { content?: string } }> };
       const text = data.choices?.[0]?.message?.content ?? "";
+      return extractJsonObject(text);
+    }
+
+    if (llm.provider === "google") {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(llm.model)}:generateContent`;
+      const response = await fetchFn(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-goog-api-key": llm.apiKey ?? ""
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+          contents: [{ role: "user", parts: [{ text: userMessage }] }],
+          generationConfig: {
+            temperature: 0.6,
+            maxOutputTokens: 3200,
+            responseMimeType: "application/json"
+          }
+        })
+      });
+      if (!response.ok) {
+        const text = await response.text().catch(() => "");
+        throw new Error(`Google Gemini API error (${response.status}): ${text.slice(0, 200)}`);
+      }
+      const data = (await response.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
       return extractJsonObject(text);
     }
 

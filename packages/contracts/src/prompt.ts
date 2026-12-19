@@ -6,7 +6,7 @@ export const PROMPT_REVISION_MAX_LENGTH = 300;
 export const promptFinishSchema = z.enum(["clay", "ink", "light"]);
 export type PromptFinish = z.infer<typeof promptFinishSchema>;
 
-export const promptLlmProviderSchema = z.enum(["anthropic", "openai", "openrouter", "workers-ai", "mock"]);
+export const promptLlmProviderSchema = z.enum(["anthropic", "openai", "google", "openrouter", "workers-ai", "mock"]);
 export type PromptLlmProvider = z.infer<typeof promptLlmProviderSchema>;
 
 export const promptJobStatusSchema = z.enum(["queued", "directing", "building", "ready", "failed"]);
