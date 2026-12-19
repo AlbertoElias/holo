@@ -1,7 +1,7 @@
 import type { HaloAction, HaloLayout, Handedness } from "@holoim/xr-ui-core";
 
 import type { HouseLook } from "../avatar/houseLook";
-import type { StageSpot, UiViewModel } from "../types/contracts";
+import type { SelfieEmote, StageSpot, UiViewModel } from "../types/contracts";
 import type { FlatHaloView } from "./flatHalo";
 
 export interface CaptureUiBridge {
@@ -35,6 +35,8 @@ export interface CaptureUiBridge {
   toggleFaceCamera: () => void;
   /** Switches between face + hands tracking and face-only without reloading (docs/features/selfie-gestures.md). */
   setBodycamEnabled: (enabled: boolean) => void;
+  /** Fires a short live emote pulse on the avatar's face (docs/features/selfie-cues.md). */
+  triggerEmote: (emote: SelfieEmote) => void;
   setHandedness: (handedness: Handedness) => void;
   toggleXr: (mode: "vr" | "ar") => void;
   /** The look panel picked a look for the house base; false when refused (docs/features/your-look.md). */

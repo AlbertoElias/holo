@@ -11,6 +11,7 @@ import { XrGaze } from './XrGaze';
 import type { BodycamSource } from '../bodycam/BodycamSource';
 import type { BodycamTracker, TrackerFrameInfo, TrackerStats } from '../bodycam/BodycamTracker';
 import type { LandmarkFrame } from '../bodycam/types';
+import type { SelfieEmote } from '../types/contracts';
 
 /** Reads each landmark frame the tracker feeds (the clip report taps it). */
 export type BodycamTap = (frame: LandmarkFrame, info: TrackerFrameInfo) => void;
@@ -20,6 +21,19 @@ export type BodycamTap = (frame: LandmarkFrame, info: TrackerFrameInfo) => void;
 const CROSSFADE_SEC = 0.25;
 // Looking down drops the upper lids a little, as real lids follow the eyes.
 const LID_FOLLOW = 0.3;
+
+// Live 1-tap emote cues (docs/features/selfie-cues.md): smooth ease-in, hold, ease-out.
+const EMOTE_IN_SEC = 0.18;
+const EMOTE_HOLD_SEC = 0.85;
+const EMOTE_OUT_SEC = 0.37;
+const EMOTE_TOTAL_SEC = EMOTE_IN_SEC + EMOTE_HOLD_SEC + EMOTE_OUT_SEC;
+
+const EMOTE_WEIGHTS: Record<SelfieEmote, FaceWeights> = {
+  smile: { mouthSmileLeft: 0.85, mouthSmileRight: 0.85, cheekSquintLeft: 0.55, cheekSquintRight: 0.55 },
+  wow: { browInnerUp: 0.85, browOuterUpLeft: 0.8, browOuterUpRight: 0.8, eyeWideLeft: 0.75, eyeWideRight: 0.75, jawOpen: 0.55, mouthFunnel: 0.35 },
+  wink: { eyeBlinkLeft: 0.95, mouthSmileLeft: 0.55, mouthSmileRight: 0.75, cheekSquintLeft: 0.45 },
+  thinking: { browDownLeft: 0.55, browInnerUp: 0.45, browOuterUpRight: 0.55, mouthPucker: 0.45, mouthRight: 0.35 }
+};
 
 export interface FaceSnapshot {
   binding: FaceBindingReport | null;
@@ -67,6 +81,8 @@ export class FaceDriver {
   private tap: BodycamTap | null = null;
   private turn = 0;
   private stepped: HTMLVideoElement | null = null;
+  private lastTimeSec = 0;
+  private activeEmote: { emote: SelfieEmote; startedAt: number } | null = null;
 
   /** `bodycam` is the camera source when upper-body/hand tracking is enabled; without it the camera drives the face only. */
   constructor(
@@ -91,6 +107,11 @@ export class FaceDriver {
   /** Automation: a full face (channels it omits are 0), or null to release. */
   setAutomationInput(sample: FaceSample | null): void {
     this.automation = sample;
+  }
+
+  /** Fires a short live emote pulse blended over the active face (docs/features/selfie-cues.md). */
+  triggerEmote(emote: SelfieEmote): void {
+    this.activeEmote = { emote, startedAt: this.lastTimeSec };
   }
 
   /** Recorded camera-tracker scores in place of the camera: they take the camera's own path to the face. */
@@ -274,10 +295,24 @@ export class FaceDriver {
     const expressionT = fade(input.timeSec - this.expressionFade.startedAt);
     const gazeT = fade(input.timeSec - this.gazeFade.startedAt);
 
+    this.lastTimeSec = input.timeSec;
     const weights: FaceWeights = {};
     for (const channel of FACE_CHANNELS) {
       const value = lerp(this.expressionFade.from[channel] ?? 0, expression[1][channel] ?? 0, expressionT);
       if (value > 1e-4) weights[channel] = value;
+    }
+    if (this.activeEmote) {
+      const elapsed = Math.max(0, input.timeSec - this.activeEmote.startedAt);
+      const env = emoteEnvelope(elapsed);
+      if (env <= 0) {
+        this.activeEmote = null;
+      } else {
+        const preset = EMOTE_WEIGHTS[this.activeEmote.emote];
+        for (const [channel, target] of Object.entries(preset) as [FaceChannel, number][]) {
+          const pulsed = target * env;
+          if (pulsed > (weights[channel] ?? 0)) weights[channel] = Math.min(1, pulsed);
+        }
+      }
     }
     const nextGaze: FaceGaze = {
       left: lerpGaze(this.gazeFade.from.left, gaze[1].left, gazeT),
@@ -306,6 +341,17 @@ export class FaceDriver {
 function fade(elapsed: number): number {
   const t = Math.min(1, Math.max(0, elapsed / CROSSFADE_SEC));
   return t * t * (3 - 2 * t);
+}
+
+function emoteEnvelope(elapsed: number): number {
+  if (elapsed >= EMOTE_TOTAL_SEC) return 0;
+  if (elapsed < EMOTE_IN_SEC) {
+    const t = Math.max(0, elapsed / EMOTE_IN_SEC);
+    return t * t * (3 - 2 * t);
+  }
+  if (elapsed < EMOTE_IN_SEC + EMOTE_HOLD_SEC) return 1;
+  const t = Math.min(1, (elapsed - EMOTE_IN_SEC - EMOTE_HOLD_SEC) / EMOTE_OUT_SEC);
+  return 1 - t * t * (3 - 2 * t);
 }
 
 function lerp(a: number, b: number, t: number): number {
