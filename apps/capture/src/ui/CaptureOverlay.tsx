@@ -25,6 +25,7 @@ import type { CaptureUiBridge } from './captureUiBridge';
 import { captureHelp, isTouchDevice } from './captureHelp';
 import { PostPanel } from './PostPanel';
 import { LookPanel } from './LookPanel';
+import { LiveCueHud, SelfieCuePanel, loadSelfieCues, parseCueBeats, saveSelfieCues, type SelfieCueConfig } from './SelfieCuePanel';
 import { hasSavedHouseLook } from '../avatar/houseLook';
 import { isSelfieJourney } from '../post/postFlow';
 
@@ -144,7 +145,25 @@ export function CaptureOverlay({ bridge }: { bridge: CaptureUiBridge }) {
   const openFind = (): void => {
     if (document.pointerLockElement) document.exitPointerLock();
     setLookOpen(false);
+    setCuesOpen(false);
     setFindOpen(true);
+  };
+  // Live beat, emote & teleprompter cues (docs/features/selfie-cues.md): selfie mode only.
+  const [cuesOpen, setCuesOpen] = useState(false);
+  const [cueConfig, setCueConfig] = useState<SelfieCueConfig>(loadSelfieCues);
+  const [manualBeatIndex, setManualBeatIndex] = useState(0);
+  const cueBeats = parseCueBeats(cueConfig.script);
+  const cuesShown = flat && selfie && cuesOpen && state.recordingState === 'idle' && !countdown.running;
+  const updateCueConfig = (next: SelfieCueConfig): void => {
+    setCueConfig(next);
+    saveSelfieCues(next);
+  };
+  const openCues = (): void => {
+    if (document.pointerLockElement) document.exitPointerLock();
+    setFindOpen(false);
+    setLookOpen(false);
+    if (trayOpen) bridge.setTrayOpen(false);
+    setCuesOpen(true);
   };
   // The look panel (docs/features/your-look.md): only for the house base, only between takes.
   const [lookOpen, setLookOpen] = useState(false);
@@ -153,6 +172,7 @@ export function CaptureOverlay({ bridge }: { bridge: CaptureUiBridge }) {
   const openLook = (): void => {
     if (document.pointerLockElement) document.exitPointerLock();
     setFindOpen(false);
+    setCuesOpen(false);
     if (trayOpen) bridge.setTrayOpen(false);
     setLookOpen(true);
   };
@@ -164,21 +184,37 @@ export function CaptureOverlay({ bridge }: { bridge: CaptureUiBridge }) {
     if (!hasSavedHouseLook()) openLook();
   });
   useEffect(() => {
-    if (trayOpen) setLookOpen(false);
+    if (trayOpen) {
+      setLookOpen(false);
+      setCuesOpen(false);
+    }
   }, [trayOpen]);
   // A take closes it: after Stop, the slot above the dock belongs to the Post panel.
   const takeBegun = state.recordingState !== 'idle' || countdown.running;
   useEffect(() => {
-    if (takeBegun) setLookOpen(false);
+    if (takeBegun) {
+      setLookOpen(false);
+      setCuesOpen(false);
+    }
   }, [takeBegun]);
   useEffect(() => {
-    if (!lookOpen) return undefined;
+    if (isRecording) setManualBeatIndex(0);
+  }, [isRecording]);
+  const activeBeatIndex =
+    cueConfig.paceSec > 0
+      ? Math.max(manualBeatIndex, Math.floor(state.recordingElapsedMs / (cueConfig.paceSec * 1000)))
+      : manualBeatIndex;
+  useEffect(() => {
+    if (!lookOpen && !cuesOpen) return undefined;
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setLookOpen(false);
+      if (event.key === 'Escape') {
+        setLookOpen(false);
+        setCuesOpen(false);
+      }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [lookOpen]);
+  }, [lookOpen, cuesOpen]);
 
   useEffect(() => {
     if (!trayOpen) trayOpenedByUi.current = false;
@@ -307,6 +343,9 @@ export function CaptureOverlay({ bridge }: { bridge: CaptureUiBridge }) {
         {flat && houseLook && state.recordingState === 'idle' && !countdown.running ? (
           <GlyphControl glyph={null} label="Look" input={input} data-testid="dock-look" aria-expanded={lookShown} onPress={() => (lookShown ? setLookOpen(false) : openLook())} />
         ) : null}
+        {flat && selfie && state.recordingState === 'idle' && !countdown.running ? (
+          <GlyphControl glyph={null} label="Cues" input={input} data-testid="dock-cues" aria-expanded={cuesShown} onPress={() => (cuesShown ? setCuesOpen(false) : openCues())} />
+        ) : null}
         {vrMode && show('record') && !isRecording ? (
           <GlyphControl glyph={null} label="Refit height" input={input} disabled={!state.heightFit.enabled} onPress={() => bridge.refitHeight()} />
         ) : null}
@@ -341,9 +380,31 @@ export function CaptureOverlay({ bridge }: { bridge: CaptureUiBridge }) {
         />
       ) : null}
 
-      <PostPanel input={input} target={target} bottom={aboveDock} hidden={isRecording || findOpen || trayOpen || lookShown} exporting={state.recordingState === 'exporting'} />
+      <PostPanel input={input} target={target} bottom={aboveDock} hidden={isRecording || findOpen || trayOpen || lookShown || cuesShown} exporting={state.recordingState === 'exporting'} />
 
       {lookShown && houseLook ? <LookPanel look={houseLook} photo={state.lookPhoto} input={input} target={target} bottom={aboveDock} onChange={(next) => bridge.setLook(next)} onPhoto={bridge.pickLookPhoto} onPrevious={bridge.previousLook} onHeight={bridge.setLookPanelHeight} /> : null}
+
+      {cuesShown ? (
+        <SelfieCuePanel
+          config={cueConfig}
+          input={input}
+          target={target}
+          bottom={aboveDock}
+          onChange={updateCueConfig}
+          onEmote={(emote) => bridge.triggerEmote(emote)}
+        />
+      ) : null}
+
+      {flat && selfie && isRecording ? (
+        <LiveCueHud
+          beats={cueBeats}
+          activeIndex={activeBeatIndex}
+          target={target}
+          bottom={aboveDock}
+          onNextBeat={() => setManualBeatIndex((idx) => Math.min(idx + 1, Math.max(0, cueBeats.length - 1)))}
+          onEmote={(emote) => bridge.triggerEmote(emote)}
+        />
+      ) : null}
 
       {flat && findOpen ? (
         <FindSheet

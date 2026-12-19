@@ -7,6 +7,7 @@ export type AppMode = 'desktop-third' | 'desktop-first' | 'vr' | 'mock-vr' | 'ar
 /** `selfie`: the phone journey's view (docs/features/phone-capture.md), in front of the avatar, waist up; view only, so exports are unchanged. */
 export type DesktopViewMode = 'third' | 'first' | 'selfie';
 export type StageSpot = 'auto' | 'left' | 'right' | 'front';
+export type SelfieEmote = 'smile' | 'wow' | 'wink' | 'thinking';
 export type VrHandSide = 'left' | 'right';
 
 export const TRACKED_HAND_JOINT_NAMES = [

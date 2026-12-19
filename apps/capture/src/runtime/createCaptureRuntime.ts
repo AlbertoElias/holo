@@ -475,6 +475,7 @@ export async function createCaptureRuntime(container: HTMLElement): Promise<Capt
         ui.setBodycamState({ enabled, handsVisible: enabled ? ui.getState().bodycam.handsVisible : false });
         capture.face.setBodycamEnabled(enabled);
       },
+      triggerEmote: (emote) => capture.face.triggerEmote(emote),
       setHandedness,
       toggleXr: (mode) => {
         const entering = !world.session;
